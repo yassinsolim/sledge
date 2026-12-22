@@ -15,7 +15,9 @@
 #include <unistd.h>
 
 #include "agent/agent_loop.hpp"
+#include "agent/auth.hpp"
 #include "agent/config.hpp"
+#include "agent/llm_client.hpp"
 #include "agent/prompts.hpp"
 #include "agent/session.hpp"
 #include "core/device_shell.hpp"
@@ -28,6 +30,7 @@
 #include "tools/extensions.hpp"
 #include "tools/frame_stats.hpp"
 #include "tools/gpu_info.hpp"
+#include "tools/learn.hpp"
 #include "tools/logcat_inspect.hpp"
 #include "tools/packages.hpp"
 #include "tools/perfetto_capture.hpp"
@@ -129,6 +132,10 @@ const std::map<std::string, std::pair<std::set<std::string>, std::set<std::strin
     {"tools", {{}, {"json"}}},
     {"tool", {{}, {}}},
     {"pkg", {{"name"}, {"json", "force"}}},
+    {"login", {{}, {}}},
+    {"logout", {{}, {}}},
+    {"providers", {{}, {"json"}}},
+    {"models", {{}, {"json"}}},
     {"config", {{}, {"force"}}},
     {"version", {{}, {}}},
     {"help", {{}, {}}},
@@ -234,6 +241,15 @@ Agent
   serve [--host 127.0.0.1] [--port 8787] [--open] [--display N] [--no-token] [--no-session]
                                              dashboard + chat in the browser (dual-screen friendly)
 
+Providers
+  login [provider] [--api-url URL] [--model NAME]
+                                             sign in: GitHub Copilot (browser code), or an API key for Anthropic, OpenAI,
+                                             Gemini, OpenRouter, xAI, DeepSeek, Groq, Mistral, Together, Fireworks,
+                                             Cerebras, Moonshot, Z.AI or a custom endpoint. No name: pick from a menu
+  logout [provider]                          forget a saved login
+  providers [--json]                         the 17 built-in providers: auth (oauth, api_key, env, none) and endpoint
+  models [provider] [--json]                 ask the provider which models it offers
+
 Other
   pkg list [--json]                          installed packages: skills, prompts and extensions
   pkg install <dir-or-git-url> [--name NAME] [--force]
@@ -247,7 +263,9 @@ Other
 Global options
   --privilege auto|direct|rish|su|adb        how device commands run (SLEDGE_PRIVILEGE)
   --profile NAME                             named model profile from the config (SLEDGE_PROFILE)
-  --provider local|openai|anthropic|openrouter|gemini|custom   (SLEDGE_PROVIDER)
+  --provider NAME                            local, ollama, github-copilot, anthropic, openai, gemini, openrouter, xai,
+                                             deepseek, groq, mistral, together, fireworks, cerebras, moonshot, zai or custom
+                                             (SLEDGE_PROVIDER; `sledge providers` lists them)
   --api-url URL  --model NAME                model endpoint (SLEDGE_API_URL, SLEDGE_MODEL; key: SLEDGE_API_KEY)
   --tool-mode auto|native|xml                tool calling format (SLEDGE_TOOL_MODE)
   --reasoning-effort low|medium|high|xhigh   how hard the model thinks (SLEDGE_REASONING_EFFORT)
@@ -258,28 +276,6 @@ Global options
 )";
 
 // ---- terminal agent observer ----------------------------------------------------------
-
-std::optional<std::string> read_line_fd(int fd, bool* interrupted) {
-    std::string line;
-    char c;
-    while (true) {
-        const ssize_t n = ::read(fd, &c, 1);
-        if (n == 1) {
-            if (c == '\n') return line;
-            line.push_back(c);
-            continue;
-        }
-        if (n == 0) {
-            if (line.empty()) return std::nullopt;
-            return line;
-        }
-        if (errno == EINTR) {
-            if (interrupted) *interrupted = true;
-            return std::nullopt;
-        }
-        return std::nullopt;
-    }
-}
 
 class TerminalObserver : public agent::AgentObserver {
 public:
@@ -337,7 +333,7 @@ public:
         }
         eprint(term::yellow("  allow: " + action) + term::bold("  [y]es / [n]o / [a]lways ? "));
         bool interrupted = false;
-        auto line = read_line_fd(STDIN_FILENO, &interrupted);
+        auto line = term::read_line(STDIN_FILENO, &interrupted);
         if (interrupted || !line) {
             eprint("\n");
             return false;
@@ -648,6 +644,295 @@ void print_resumed(const agent::Agent& ag) {
     }
 }
 
+// ---- providers, logins and models ----------------------------------------------------------------------------------
+
+// One answer to a prompt. Nullopt at the end of input (callers treat that as an empty answer); `*cancelled` is set
+// when Ctrl+C interrupted the read.
+std::optional<std::string> ask(const std::string& prompt, bool secret, bool* cancelled) {
+    print(prompt);
+    bool interrupted = false;
+    auto line = secret ? term::read_line_hidden(STDIN_FILENO, &interrupted) : term::read_line(STDIN_FILENO, &interrupted);
+    if (interrupted) {
+        print("\n");
+        *cancelled = true;
+        return std::nullopt;
+    }
+    if (!line) {
+        print("\n");
+        return std::nullopt;
+    }
+    if (!term::stdin_is_tty()) print("\n");  // a terminal echoes the Enter key; a pipe does not
+    return std::string(trim(*line));
+}
+
+// A list entry of `sledge login` and /login.
+std::string menu_line(size_t number, const ProviderStatus& st) {
+    const ProviderInfo& p = *st.info;
+    std::string mark;
+    if (st.stored) {
+        mark = term::green("[logged in]");
+    } else if (st.env_set) {
+        mark = term::cyan("[env: " + p.key_env + "]");
+    } else if (p.auth == AuthKind::None) {
+        mark = term::dim("[no sign-in needed]");
+    }
+    return strf("%3zu) %-15s ", number, p.name.c_str()) + p.display + (mark.empty() ? std::string() : "  " + mark);
+}
+
+// A provider row of `sledge providers` and /providers; `*` marks the active provider.
+std::string provider_row(const ProviderStatus& st, bool active) {
+    const ProviderInfo& p = *st.info;
+    std::vector<std::string> notes;
+    if (!st.model.empty()) notes.push_back("model " + st.model);
+    if (!p.aliases.empty()) notes.push_back("aka " + join(p.aliases, ", "));
+    if (!p.key_env.empty()) notes.push_back("env " + p.key_env + (st.env_set ? " (set)" : ""));
+    if (st.stored && st.auth == "env") notes.push_back("login also saved");
+    if (p.auth == AuthKind::None) notes.push_back("no key needed");
+    return strf("%c %-15s %-8s ", active ? '*' : ' ', p.name.c_str(), st.auth.c_str()) +
+           (st.endpoint.empty() ? std::string("(a login or --api-url sets it)") : st.endpoint) +
+           (notes.empty() ? std::string() : term::dim("  " + join(notes, "; ")));
+}
+
+std::string providers_text(const std::string& auth_path, const std::string& active_provider) {
+    std::string out = term::bold("  PROVIDER        AUTH     ENDPOINT") + "\n";
+    for (const ProviderStatus& st : provider_statuses(auth_path)) out += provider_row(st, st.info->name == active_provider) + "\n";
+    const std::string problem = credentials_file_error(auth_path);
+    if (!problem.empty()) out += term::yellow("warning: " + problem) + "\n";
+    out += term::dim("* is the active provider  |  logins: " + auth_path + "  |  sledge login <provider> signs in") + "\n";
+    return out;
+}
+
+json::Value providers_json(const std::string& auth_path, const std::string& active_provider) {
+    json::Value list = json::Value::array();
+    for (const ProviderStatus& st : provider_statuses(auth_path)) {
+        const ProviderInfo& p = *st.info;
+        json::Value aliases = json::Value::array();
+        for (const std::string& a : p.aliases) aliases.push_back(a);
+        list.push_back(json::obj({{"name", p.name},
+                                  {"display", p.display},
+                                  {"aliases", std::move(aliases)},
+                                  {"auth", st.auth},
+                                  {"logged_in", st.stored},
+                                  {"env_var", p.key_env.empty() ? json::Value() : json::Value(p.key_env)},
+                                  {"env_set", st.env_set},
+                                  {"endpoint", st.endpoint},
+                                  {"default_model", st.model},
+                                  {"active", p.name == active_provider}}));
+    }
+    return json::obj({{"auth_file", auth_path}, {"active", active_provider}, {"providers", std::move(list)}});
+}
+
+struct LoginOutcome {
+    bool ok = false;
+    bool cancelled = false;
+    std::string provider;  // canonical name of the provider that was chosen
+    std::string error;
+};
+
+LoginOutcome login_failed(LoginOutcome out, std::string error) {
+    out.error = std::move(error);
+    return out;
+}
+
+// `sledge login` and /login: pick a provider (the menu when `requested` is empty) and sign in to it. GitHub
+// Copilot runs the browser device flow; the API-key providers ask for the key with echo off, then for an optional
+// default model (`url_flag` and `model_flag` answer those questions up front); local servers need nothing.
+LoginOutcome run_login(const std::string& auth_path, const std::string& requested, const std::string& url_flag,
+                       const std::string& model_flag) {
+    LoginOutcome out;
+    bool cancelled = false;
+    const auto stop = [&] {
+        out.cancelled = true;
+        return out;
+    };
+    const std::vector<ProviderStatus> statuses = provider_statuses(auth_path);
+    std::string choice = requested;
+    if (choice.empty()) {
+        print(term::bold("Sign in to a provider") + term::dim("  (Ctrl+C cancels)") + "\n");
+        for (size_t i = 0; i < statuses.size(); ++i) print(menu_line(i + 1, statuses[i]) + "\n");
+        auto answer = ask("Provider (number or name): ", false, &cancelled);
+        if (cancelled || !answer || answer->empty()) return stop();
+        choice = *answer;
+    }
+    const ProviderInfo* info = nullptr;
+    if (choice.find_first_not_of("0123456789") == std::string::npos) {
+        const auto n = parse_int(choice);
+        if (!n || *n < 1 || static_cast<size_t>(*n) > statuses.size()) {
+            return login_failed(out, "there is no provider number " + choice + " (sledge providers lists them)");
+        }
+        info = statuses[static_cast<size_t>(*n - 1)].info;
+    } else {
+        info = find_provider(choice);
+    }
+    if (!info) return login_failed(out, "unknown provider '" + choice + "' (sledge providers lists them)");
+    out.provider = info->name;
+
+    if (info->auth == AuthKind::None) {
+        print(info->display + " runs on this device and needs no sign-in: start its server, then use it with --provider " +
+              info->name + "\n");
+        out.ok = true;
+        return out;
+    }
+
+    const std::optional<StoredCredential> existing = load_credential(auth_path, info->name);
+    StoredCredential cred;
+    cred.provider = info->name;
+    if (existing) cred.default_model = existing->default_model;
+    cred.default_model = !model_flag.empty() ? model_flag : cred.default_model;
+    const auto ask_model = [&]() {
+        if (!model_flag.empty()) return true;
+        const std::string keeps = !cred.default_model.empty() ? cred.default_model
+                                  : info->default_model.empty() ? std::string("the server's default")
+                                                                : info->default_model;
+        auto answer = ask("Default model (Enter keeps " + keeps + "): ", false, &cancelled);
+        if (cancelled) return false;
+        if (answer && !answer->empty()) cred.default_model = *answer;
+        return true;
+    };
+
+    if (info->auth == AuthKind::OAuthCopilot) {
+        CopilotLoginOptions opt;
+        opt.cancel = &g_interrupted;
+        opt.on_code = [](const DeviceCode& dc) {
+            print("Open " + term::bold(dc.verification_uri) + " and enter code: " + term::bold(dc.user_code) + "\n");
+            print(term::dim("Waiting for you to approve it in the browser (Ctrl+C cancels)...") + "\n");
+        };
+        const CopilotLoginResult r = copilot_device_login(auth_path, opt);
+        if (r.cancelled) return stop();
+        if (!r.ok) return login_failed(out, r.error);
+        print(term::green("Signed in to " + info->display) + term::dim("  (saved to " + auth_path + ")") + "\n");
+        // The device sign-in saved the tokens; a default model is a second, optional write.
+        cred = r.credential;
+        if (!model_flag.empty()) cred.default_model = model_flag;
+        if (!ask_model()) return stop();
+        if (cred.default_model != r.credential.default_model) {
+            std::string err;
+            if (!save_credential(auth_path, cred, &err)) return login_failed(out, "the default model was not saved: " + err);
+        }
+        out.ok = true;
+        return out;
+    }
+
+    // API key.
+    cred.type = "api_key";
+    cred.api_url = !url_flag.empty() ? url_flag : (existing ? existing->api_url : std::string());
+    if (info->name == "custom") {
+        if (url_flag.empty()) {
+            auto url = ask("Base URL of the OpenAI-compatible server" +
+                               (cred.api_url.empty() ? std::string() : " (Enter keeps " + cred.api_url + ")") +
+                               " (e.g. https://host/v1): ",
+                           false, &cancelled);
+            if (cancelled) return stop();
+            if (url && !url->empty()) cred.api_url = *url;
+        }
+        std::string url_error;
+        if (cred.api_url.empty() || !http::parse_url(cred.api_url, &url_error)) {
+            return login_failed(out, "custom needs a base URL that starts with http:// or https://");
+        }
+    }
+    auto key = ask("API key for " + info->display + (info->name == "custom" ? " (Enter for none)" : "") + ", input hidden: ", true,
+                   &cancelled);
+    if (cancelled) return stop();
+    cred.api_key = key ? *key : std::string();
+    if (cred.api_key.find_first_of(" \t\r\n") != std::string::npos) return login_failed(out, "an API key has no spaces; nothing was saved");
+    if (cred.api_key.empty() && info->name != "custom") return login_failed(out, "no key entered; nothing was saved");
+    if (!ask_model()) return stop();
+    std::string err;
+    if (!save_credential(auth_path, cred, &err)) return login_failed(out, err);
+    print(term::green("Saved the " + info->display + " key") + term::dim("  (" + auth_path + ", mode 600)") + "\n");
+    out.ok = true;
+    return out;
+}
+
+// `sledge logout` and /logout. Returns false (with `error`) when there was nothing to remove or the file is unusable.
+bool run_logout(const std::string& auth_path, const std::string& requested, std::string* provider, std::string* error,
+                bool* cancelled) {
+    std::string choice = requested;
+    if (choice.empty()) {
+        const std::vector<StoredCredential> stored = load_credentials(auth_path);
+        if (stored.empty()) {
+            *error = "no saved logins in " + auth_path;
+            return false;
+        }
+        print(term::bold("Sign out of a provider") + term::dim("  (Ctrl+C cancels)") + "\n");
+        for (size_t i = 0; i < stored.size(); ++i) {
+            const ProviderInfo* p = find_provider(stored[i].provider);
+            print(strf("%3zu) %-15s ", i + 1, stored[i].provider.c_str()) + (p ? p->display : std::string()) + "\n");
+        }
+        auto answer = ask("Provider (number or name): ", false, cancelled);
+        if (*cancelled || !answer || answer->empty()) {
+            *cancelled = true;
+            return false;
+        }
+        choice = *answer;
+        if (choice.find_first_not_of("0123456789") == std::string::npos) {
+            const auto n = parse_int(choice);
+            if (!n || *n < 1 || static_cast<size_t>(*n) > stored.size()) {
+                *error = "there is no entry number " + choice;
+                return false;
+            }
+            choice = stored[static_cast<size_t>(*n - 1)].provider;
+        }
+    }
+    const ProviderInfo* info = find_provider(choice);
+    if (!info) {
+        *error = "unknown provider '" + choice + "' (sledge providers lists them)";
+        return false;
+    }
+    *provider = info->name;
+    std::string remove_error;
+    if (!remove_credential(auth_path, info->name, &remove_error)) {
+        *error = remove_error.empty() ? "no saved login for " + info->name + " in " + auth_path : remove_error;
+        return false;
+    }
+    forget_copilot_sessions();  // a signed-out process must not keep using the token it already holds
+    return true;
+}
+
+// The provider (or profile) `name` names, as settings: the active ones when `name` is empty. Null when it is neither.
+std::optional<LlmSettings> settings_for(const Config& cfg, const std::string& name, std::string* error) {
+    if (name.empty()) return cfg.llm;
+    if (!find_provider(name) && !cfg.profiles.find(name)) {
+        *error = "unknown provider '" + name + "' (sledge providers lists them)";
+        return std::nullopt;
+    }
+    Config next = cfg;
+    if (!select_model(next, name, error)) return std::nullopt;
+    return next.llm;
+}
+
+// The model ids one per line (`*` marks the active model when `active` is not empty), or the error.
+std::string models_text(const agent::ModelList& list, const std::string& active) {
+    std::string out;
+    for (const agent::ModelInfo& m : list.models) {
+        out += (active.empty() ? std::string() : (m.id == active ? "* " : "  ")) + m.id +
+               (m.name.empty() ? std::string() : term::dim("  " + m.name)) + "\n";
+    }
+    return out;
+}
+
+json::Value models_json(const LlmSettings& llm, const agent::ModelList& list) {
+    json::Value models = json::Value::array();
+    for (const agent::ModelInfo& m : list.models) {
+        json::Value item = json::obj({{"id", m.id}});
+        if (!m.name.empty()) item.set("name", m.name);
+        models.push_back(std::move(item));
+    }
+    return json::obj({{"provider", llm.provider}, {"url", list.url}, {"models", std::move(models)}});
+}
+
+// After /model switched providers: say so when it has no credentials yet.
+void warn_if_signed_out(const std::string& auth_path, const LlmSettings& llm) {
+    for (const ProviderStatus& st : provider_statuses(auth_path)) {
+        if (st.info->name != llm.provider || st.info->auth == AuthKind::None || st.auth != "none") continue;
+        if (st.info->name == "custom" && !llm.api_url.empty()) return;
+        print(term::yellow("no credentials for " + st.info->name + ": /login " + st.info->name +
+                           (st.info->key_env.empty() ? std::string() : ", or set " + st.info->key_env)) +
+              "\n");
+        return;
+    }
+}
+
 // Where a skill or prompt template came from, for /skills and /prompts.
 std::string source_label(bool global, const std::string& package) {
     if (!package.empty()) return "  (package " + package + ")";
@@ -765,18 +1050,15 @@ bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, Term
     } else if (cmd == "/model") {
         const std::string name = arg(1);
         if (!name.empty()) {
-            Config& cfg = ag.mutable_config();
+            // A profile, provider/model (the text before the first '/' is a provider), a provider alone, or a model of
+            // the current provider.
+            Config next = ag.config();
             std::string err;
-            if (cfg.profiles.find(name)) {
-                if (apply_profile(cfg, name, &err)) {
-                    ag.set_llm(cfg.llm);
-                } else {
-                    print(term::red(err) + "\n");
-                }
+            if (select_model(next, name, &err)) {
+                ag.set_llm(next.llm);
+                ag.mutable_config().profile = next.profile;
             } else {
-                LlmSettings llm = cfg.llm;
-                llm.model = name;
-                ag.set_llm(llm);
+                print(term::red(err) + "\n");
             }
         }
         const LlmSettings& llm = ag.config().llm;
@@ -785,7 +1067,67 @@ bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, Term
         print(strf("provider %s, model %s, %s (tools: %s, reasoning: %s)\n", llm.provider.c_str(),
                    llm.model.empty() ? "(server default)" : llm.model.c_str(), llm.api_url.c_str(), llm.tool_mode.c_str(),
                    llm.reasoning_effort.empty() ? "model default" : llm.reasoning_effort.c_str()));
-        if (!profiles.empty()) print(term::dim("profiles:" + profiles + "  (/model NAME switches)") + "\n");
+        warn_if_signed_out(ag.config().auth_path, llm);
+        print(term::dim("/model <provider>/<model> switches both (/providers lists the providers, /models the models)" +
+                        (profiles.empty() ? std::string() : "; profiles:" + profiles)) +
+              "\n");
+    } else if (cmd == "/providers") {
+        print(providers_text(ag.config().auth_path, ag.config().llm.provider));
+    } else if (cmd == "/models") {
+        std::string err;
+        auto llm = settings_for(ag.config(), arg(1), &err);
+        if (!llm) {
+            print(term::red(err) + "\n");
+        } else {
+            print(term::dim("asking " + llm->provider + " for its models...") + "\n");
+            const agent::ModelList list = agent::fetch_provider_models(*llm, &g_interrupted);
+            if (!list.ok) {
+                print(term::red("error: " + list.error) + "\n");
+            } else {
+                print(models_text(list, llm->provider == ag.config().llm.provider ? ag.config().llm.model : std::string()));
+                print(term::dim(strf("%zu model(s); /model %s/<id> switches", list.models.size(), llm->provider.c_str())) + "\n");
+            }
+        }
+    } else if (cmd == "/login") {
+        const LoginOutcome r = run_login(ag.config().auth_path, arg(1), std::string(), std::string());
+        if (r.cancelled) {
+            print(term::yellow("(cancelled)") + "\n");
+        } else if (!r.ok) {
+            print(term::red("error: " + r.error) + "\n");
+        } else {
+            bool cancelled = false;
+            auto answer = ask("Switch to " + r.provider + " now? [Y/n] ", false, &cancelled);
+            if (!cancelled && answer && (answer->empty() || to_lower(*answer) == "y" || to_lower(*answer) == "yes")) {
+                Config next = ag.config();
+                std::string err;
+                if (select_model(next, r.provider, &err)) {
+                    ag.set_llm(next.llm);
+                    ag.mutable_config().profile = next.profile;
+                    print("provider " + next.llm.provider + ", model " +
+                          (next.llm.model.empty() ? std::string("(server default)") : next.llm.model) + "\n");
+                } else {
+                    print(term::red(err) + "\n");
+                }
+            }
+        }
+    } else if (cmd == "/logout") {
+        std::string provider, err;
+        bool cancelled = false;
+        if (run_logout(ag.config().auth_path, arg(1), &provider, &err, &cancelled)) {
+            print("signed out of " + provider + term::dim("  (removed from " + ag.config().auth_path + ")") + "\n");
+            const ProviderInfo* info = find_provider(provider);
+            if (info && !info->key_env.empty() && !sledge::env(info->key_env.c_str()).empty()) {
+                print(term::yellow("$" + info->key_env + " is still set and keeps working") + "\n");
+            }
+            if (provider == ag.config().llm.provider) print(term::dim("this conversation's provider has no login now: /model switches") + "\n");
+        } else if (cancelled) {
+            print(term::yellow("(cancelled)") + "\n");
+        } else {
+            print(term::red(err) + "\n");
+        }
+    } else if (cmd == "/lessons") {
+        print(tools::format_lessons_text(tools::list_lessons(env.workspace, home_dir(), arg(1), 50)));
+        print(term::dim("the agent saves lessons with save_lesson; /reflect asks it to review this session") + "\n");
     } else if (cmd == "/approve" || cmd == "/approval") {
         const std::string mode = to_lower(arg(1));
         if (mode == "ask" || mode == "auto" || mode == "deny") ag.mutable_config().approval = mode;
@@ -891,7 +1233,13 @@ bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, Term
               "/fps [pkg] [sec]       frame pacing of an app (default: foreground, 5 s)\n"
               "/thermals [sec]        temperatures and throttling\n"
               "/logcat [pkg]          errors, crashes and graphics problems\n"
-              "/model [name|profile]  show or switch the model\n"
+              "/model [spec]          show or switch the model: a name, a profile, or <provider>/<model>\n"
+              "/models [provider]     ask the provider which models it offers\n"
+              "/providers             the 17 built-in providers with auth status and endpoint\n"
+              "/login [provider]      sign in (GitHub Copilot in the browser, or an API key); no name shows a menu\n"
+              "/logout [provider]     forget a saved login\n"
+              "/lessons [scope]       lessons the agent saved (workspace, global or all)\n"
+              "/reflect [focus]       ask the agent to review this session and save lessons and skills\n"
               "/approve ask|auto|deny approval for shell commands and file writes\n"
               "/tools                 list agent tools\n"
               "/skills                list skills (the model loads them with read_skill)\n"
@@ -997,7 +1345,7 @@ int cmd_chat(const Cli& cli, Env& env) {
         print(term::bold(term::cyan("> ")));
         g_interrupted.store(false);
         bool interrupted = false;
-        auto line = read_line_fd(STDIN_FILENO, &interrupted);
+        auto line = term::read_line(STDIN_FILENO, &interrupted);
         if (interrupted) {
             const int64_t now = monotonic_ms();
             print("\n");
@@ -1015,25 +1363,36 @@ int cmd_chat(const Cli& cli, Env& env) {
         std::string message = text;
         if (text[0] == '/') {
             const auto words = split_ws(text);
-            std::string expand_error;
-            std::string expanded;
-            if (to_lower(words[0]) == "/prompt") {
-                expanded = expand_template_command(text, env, true, &expand_error);
-            } else {
-                bool quit = false;
-                if (run_slash_command(text, ag, env, obs, &quit)) {
-                    if (quit) break;
+            if (to_lower(words[0]) == "/reflect") {
+                // Not a prompt template: the agent reviews the session and saves what is reusable.
+                if (ag.stats().turns == 0) {
+                    print(term::dim("nothing to reflect on yet: work on something first") + "\n");
                     continue;
                 }
-                expanded = expand_template_command(text, env, false, &expand_error);
-                if (expanded.empty()) expand_error = "unknown command; /help lists them";
+                const size_t focus_at = text.find_first_of(" \t");
+                message = tools::reflection_prompt(focus_at == std::string::npos ? std::string() : text.substr(focus_at));
+                print(term::dim("reflecting on this session (it may call save_lesson and manage_skill)") + "\n");
+            } else {
+                std::string expand_error;
+                std::string expanded;
+                if (to_lower(words[0]) == "/prompt") {
+                    expanded = expand_template_command(text, env, true, &expand_error);
+                } else {
+                    bool quit = false;
+                    if (run_slash_command(text, ag, env, obs, &quit)) {
+                        if (quit) break;
+                        continue;
+                    }
+                    expanded = expand_template_command(text, env, false, &expand_error);
+                    if (expanded.empty()) expand_error = "unknown command; /help lists them";
+                }
+                if (expanded.empty()) {
+                    print(term::yellow(expand_error) + "\n");
+                    continue;
+                }
+                print(term::dim("prompt template: " + preview(expanded, 100)) + "\n");
+                message = std::move(expanded);
             }
-            if (expanded.empty()) {
-                print(term::yellow(expand_error) + "\n");
-                continue;
-            }
-            print(term::dim("prompt template: " + preview(expanded, 100)) + "\n");
-            message = std::move(expanded);
         }
         const int64_t start = monotonic_ms();
         agent::RunResult r = ag.run(message, obs, &g_interrupted);
@@ -1110,6 +1469,91 @@ int cmd_pkg(const Cli& cli, Env& env) {
            "       sledge pkg install <dir-or-git-url> [--name NAME] [--force]\n"
            "       sledge pkg remove <name>\n");
     return 2;
+}
+
+int cmd_login(const Cli& cli, Env& env) {
+    if (cli.pos.size() > 1) {
+        eprint("usage: sledge login [provider] [--api-url URL] [--model NAME]\n");
+        return 2;
+    }
+    // `sledge --provider openai login` works too.
+    const std::string requested = cli.pos.empty() ? cli.get("provider") : cli.pos[0];
+    const LoginOutcome r = run_login(env.cfg.auth_path, requested, cli.get("api-url"), cli.get("model"));
+    if (r.cancelled) {
+        eprint(term::yellow("cancelled") + "\n");
+        return g_interrupted.load() ? 130 : 1;
+    }
+    if (!r.ok) {
+        eprint(term::red("error: ") + r.error + "\n");
+        return 1;
+    }
+    const ProviderInfo* info = find_provider(r.provider);
+    print(term::dim("use it:  sledge --provider " + r.provider + " chat    (or /model " + r.provider + " inside sledge chat)") + "\n");
+    if (info && info->auth != AuthKind::None) {
+        print(term::dim("models:  sledge models " + r.provider + "    |  sign out:  sledge logout " + r.provider) + "\n");
+    }
+    return 0;
+}
+
+int cmd_logout(const Cli& cli, Env& env) {
+    if (cli.pos.size() > 1) {
+        eprint("usage: sledge logout [provider]\n");
+        return 2;
+    }
+    std::string provider, err;
+    bool cancelled = false;
+    if (!run_logout(env.cfg.auth_path, cli.pos.empty() ? cli.get("provider") : cli.pos[0], &provider, &err, &cancelled)) {
+        if (cancelled) {
+            eprint(term::yellow("cancelled") + "\n");
+            return g_interrupted.load() ? 130 : 1;
+        }
+        eprint(term::red("error: ") + err + "\n");
+        return 1;
+    }
+    print("signed out of " + provider + term::dim("  (removed from " + env.cfg.auth_path + ")") + "\n");
+    const ProviderInfo* info = find_provider(provider);
+    if (info && !info->key_env.empty() && !sledge::env(info->key_env.c_str()).empty()) {
+        print(term::yellow("$" + info->key_env + " is still set and keeps working") + "\n");
+    }
+    return 0;
+}
+
+int cmd_providers(const Cli& cli, Env& env) {
+    if (!cli.pos.empty()) {
+        eprint("usage: sledge providers [--json]\n");
+        return 2;
+    }
+    if (cli.has("json")) {
+        print(providers_json(env.cfg.auth_path, env.cfg.llm.provider).dump(2) + "\n");
+    } else {
+        print(providers_text(env.cfg.auth_path, env.cfg.llm.provider));
+    }
+    return 0;
+}
+
+int cmd_models(const Cli& cli, Env& env) {
+    if (cli.pos.size() > 1) {
+        eprint("usage: sledge models [provider] [--json]\n");
+        return 2;
+    }
+    std::string err;
+    auto llm = settings_for(env.cfg, cli.pos.empty() ? cli.get("provider") : cli.pos[0], &err);
+    if (!llm) {
+        eprint(term::red("error: ") + err + "\n");
+        return 2;
+    }
+    const agent::ModelList list = agent::fetch_provider_models(*llm, &g_interrupted);
+    if (!list.ok) {
+        eprint(term::red("error: ") + list.error + "\n");
+        return list.error == "cancelled" ? 130 : 1;
+    }
+    if (cli.has("json")) {
+        print(models_json(*llm, list).dump(2) + "\n");
+        return 0;
+    }
+    print(models_text(list, std::string()));
+    eprint(term::dim(strf("%s: %zu model(s) from %s", llm->provider.c_str(), list.models.size(), list.url.c_str())) + "\n");
+    return 0;
 }
 
 int cmd_rpc(const Cli&, Env& env) {
@@ -1231,6 +1675,7 @@ int main(int argc, char** argv) {
     ov.approval = cli.has("yes") ? std::string("auto") : cli.get("approval");
     ov.tool_mode = cli.get("tool-mode");
     ov.reasoning_effort = cli.get("reasoning-effort");
+    ov.auth_path = default_auth_path();
     if (!normalize_reasoning_effort(ov.reasoning_effort)) {
         eprint(term::red("error: ") + "unknown --reasoning-effort '" + ov.reasoning_effort +
                "' (use low, medium, high or xhigh)\n");
@@ -1241,12 +1686,13 @@ int main(int argc, char** argv) {
     if (cli.has("unrestricted")) cfg.unrestricted_fs = true;
     for (const std::string& w : cfg.warnings) eprint(term::yellow("warning: ") + w + "\n");
 
-    const std::set<std::string> cancellable = {"fps", "thermals", "trace", "ask", "chat", "serve", "tool", "rpc", "pkg"};
+    const std::set<std::string> cancellable = {"fps",   "thermals", "trace", "ask",   "chat", "serve",
+                                               "tool",  "rpc",      "pkg",   "login", "models"};
     if (cancellable.count(cli.command)) install_interrupt_handler();
 
-    // The agent's file tools never see Sledge's own config: it can hold API keys.
+    // The agent's file tools never see Sledge's own config or its credentials file: they hold API keys and tokens.
     Env env{cfg, DeviceShell(cfg.shell),
-            tools::Workspace(cfg.workspace, cfg.unrestricted_fs, {cfg.config_path, default_config_path()}),
+            tools::Workspace(cfg.workspace, cfg.unrestricted_fs, {cfg.config_path, default_config_path(), default_auth_path()}),
             tools::build_default_registry(),
             cfg.save_sessions && !cli.has("no-session") ? agent::default_sessions_dir() : std::string(),
             {}};
@@ -1264,6 +1710,10 @@ int main(int argc, char** argv) {
     if (c == "tools") return cmd_tools(cli, env);
     if (c == "tool") return cmd_tool(cli, env);
     if (c == "pkg") return cmd_pkg(cli, env);
+    if (c == "login") return cmd_login(cli, env);
+    if (c == "logout") return cmd_logout(cli, env);
+    if (c == "providers") return cmd_providers(cli, env);
+    if (c == "models") return cmd_models(cli, env);
     if (c == "rpc") return cmd_rpc(cli, env);
     if (c == "config") return cmd_config(cli, env);
     print(kUsage);

@@ -1,6 +1,7 @@
 // ANSI terminal styling that switches itself off for pipes and NO_COLOR.
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -10,6 +11,13 @@ void init(bool force_off = false);
 bool color();
 bool stdout_is_tty();
 bool stdin_is_tty();
+
+// One line from `fd`, without its line ending; nullopt at end of input, and also when a signal (Ctrl+C) interrupted
+// the read, in which case `*interrupted` (may be null) is set.
+std::optional<std::string> read_line(int fd, bool* interrupted = nullptr);
+// The same for a secret (an API key): when `fd` is a terminal its echo is turned off while the line is typed and
+// restored afterwards, even when the read is interrupted. A pipe or a file is read like read_line().
+std::optional<std::string> read_line_hidden(int fd, bool* interrupted = nullptr);
 
 std::string bold(std::string_view s);
 std::string dim(std::string_view s);

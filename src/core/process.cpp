@@ -63,10 +63,17 @@ std::string Result::describe() const {
     return strf("exit %d", exit_code);
 }
 
-const std::string& shell_path() {
-    static const std::string path = is_executable_file("/system/bin/sh") ? "/system/bin/sh" : "/bin/sh";
-    return path;
+std::string resolve_shell_path(std::string_view termux_prefix) {
+    if (!termux_prefix.empty()) {
+        std::string termux_sh = path_join(path_join(termux_prefix, "bin"), "sh");
+        if (is_executable_file(termux_sh)) return termux_sh;
+    }
+    return is_executable_file("/system/bin/sh") ? "/system/bin/sh" : "/bin/sh";
 }
+
+std::string resolve_shell_path() { return resolve_shell_path(env("PREFIX")); }
+
+std::string shell_path() { return resolve_shell_path(); }
 
 Result shell(std::string_view command, const Options& options) {
     return run({shell_path(), "-c", std::string(command)}, options);

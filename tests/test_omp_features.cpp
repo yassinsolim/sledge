@@ -1,9 +1,13 @@
 // Agent harness features: Muse Glimmer tool calls and reasoning, persistent sessions, project context
 // (AGENTS.md / SLEDGE.md), glob_files, todo_list, read_file ranges, the git tools, the /compact and /undo history
-// operations, session branches (/branch, /tree), executable extensions, packages and the headless JSON-RPC mode.
-// The agent-loop tests run against a scripted local model server; the CLI tests run the built `sledge` binary.
+// operations, session branches (/branch, /tree), executable extensions, packages and the headless JSON-RPC mode;
+// provider logins (the 17-provider catalog, auth.json, GitHub Copilot's device sign-in and token renewal, model
+// listing, /model <provider>/<model>, the Termux shell) and what the agent keeps for itself (lessons, skills).
+// The agent-loop tests run against a scripted local model server and a mock GitHub; the CLI tests run the built
+// `sledge` binary.
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -12,15 +16,19 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/stat.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include "agent/agent_loop.hpp"
+#include "agent/auth.hpp"
 #include "agent/config.hpp"
 #include "agent/llm_client.hpp"
 #include "agent/prompts.hpp"
@@ -29,11 +37,13 @@
 #include "core/device_shell.hpp"
 #include "core/http.hpp"
 #include "core/process.hpp"
+#include "core/term.hpp"
 #include "core/util.hpp"
 #include "server/rpc.hpp"
 #include "server/web_ui.hpp"
 #include "test_framework.hpp"
 #include "tools/extensions.hpp"
+#include "tools/learn.hpp"
 #include "tools/packages.hpp"
 #include "tools/registry.hpp"
 #include "tools/skills.hpp"
@@ -2732,7 +2742,7 @@ constexpr const char* kProtocolManifest = R"JSON({
   "name": "proto",
   "description": "Protocol test extension",
   "executable": "./run.sh",
-  "timeout_sec": 1,
+  "timeout_sec": 3,
   "tools": [
     {"name": "echo", "description": "Echo the request", "read_only": true,
      "parameters": {"type": "object", "properties": {"msg": {"type": "string"}, "count": {"type": "integer"}}, "required": ["msg"]}},
@@ -2994,8 +3004,8 @@ TEST(extension_tools_run_through_the_registry_with_the_documented_protocol) {
     const int64_t before = monotonic_ms();
     r = reg.call("slow", json::Value::object(), env);
     CHECK(!r.ok);
-    CHECK(contains(r.data["error"].as_string(), "extension proto timed out after 1 s"));
-    CHECK(monotonic_ms() - before < 4000);
+    CHECK(contains(r.data["error"].as_string(), "extension proto timed out after 3 s"));
+    CHECK(monotonic_ms() - before < 6000);
 
     // Cancelling (Ctrl+C) stops it too.
     std::atomic<bool> cancel{true};
@@ -4244,11 +4254,15 @@ std::string cli_binary() {
 class CliEnv {
 public:
     explicit CliEnv(const std::string& home) : home_("HOME", home) {
-        for (const char* name : {"XDG_DATA_HOME", "XDG_CONFIG_HOME", "SLEDGE_CONFIG", "SLEDGE_PROFILE", "SLEDGE_PROVIDER",
-                                 "SLEDGE_API_URL", "SLEDGE_API_KEY", "SLEDGE_MODEL", "SLEDGE_TOOL_MODE",
+        for (const char* name : {"XDG_DATA_HOME", "XDG_CONFIG_HOME", "SLEDGE_CONFIG", "SLEDGE_AUTH", "SLEDGE_PROFILE",
+                                 "SLEDGE_PROVIDER", "SLEDGE_API_URL", "SLEDGE_API_KEY", "SLEDGE_MODEL", "SLEDGE_TOOL_MODE",
                                  "SLEDGE_REASONING_EFFORT", "SLEDGE_PRIVILEGE", "SLEDGE_WORKSPACE", "SLEDGE_APPROVAL",
                                  "SLEDGE_ADB_SERIAL"}) {
             cleared_.push_back(std::make_unique<ScopedEnv>(name, std::string(), true));
+        }
+        // The providers' own key variables (OPENAI_API_KEY, GITHUB_COPILOT_TOKEN, ...) are not the developer's to lend.
+        for (const ProviderInfo& p : provider_catalog()) {
+            if (!p.key_env.empty()) cleared_.push_back(std::make_unique<ScopedEnv>(p.key_env.c_str(), std::string(), true));
         }
     }
 
@@ -4654,6 +4668,2780 @@ TEST(cli_tools_lists_and_runs_extension_tools_and_rpc_serves_them) {
     parse_rpc_output(r.out, u);
     CHECK(contains(u.error(1)["message"].as_string(), "branching needs saved sessions"));
     CHECK_EQ(ag::list_sessions(home.sub(".sledge/sessions")).size(), size_t(2));
+}
+
+// ---- provider logins: the Termux shell, the provider catalog, auth.json and the sign-in flows -----------------------------
+
+namespace {
+
+// Clears every variable a provider takes its key from, so the developer's own keys never reach a test.
+class NoProviderKeys {
+public:
+    NoProviderKeys() {
+        for (const ProviderInfo& p : provider_catalog()) {
+            if (!p.key_env.empty()) cleared_.push_back(std::make_unique<ScopedEnv>(p.key_env.c_str(), std::string(), true));
+        }
+    }
+
+private:
+    std::vector<std::unique_ptr<ScopedEnv>> cleared_;
+};
+
+unsigned perm_bits(const std::string& path) {
+    struct stat st {};
+    return ::stat(path.c_str(), &st) == 0 ? static_cast<unsigned>(st.st_mode & 0777) : 0u;
+}
+
+json::Value read_json_file(const std::string& path) {
+    const auto text = read_text_file(path);
+    if (!text) return json::Value();
+    return json::parse(*text).value_or(json::Value());
+}
+
+StoredCredential api_key_login(const std::string& provider, const std::string& key, const std::string& model = std::string(),
+                               const std::string& url = std::string()) {
+    StoredCredential c;
+    c.provider = provider;
+    c.type = "api_key";
+    c.api_key = key;
+    c.default_model = model;
+    c.api_url = url;
+    return c;
+}
+
+StoredCredential copilot_login(const std::string& github_token, const std::string& copilot_token, int64_t expires_at,
+                               const std::string& api_base = std::string(), const std::string& model = std::string()) {
+    StoredCredential c;
+    c.provider = "github-copilot";
+    c.type = "oauth_copilot";
+    c.github_token = github_token;
+    c.copilot_token = copilot_token;
+    c.copilot_expires_at = expires_at;
+    c.api_base = api_base;
+    c.default_model = model;
+    return c;
+}
+
+// The settings `provider` has once its defaults, and the login saved in `auth_path`, are filled in.
+LlmSettings provider_settings(const std::string& provider, const std::string& auth_path = std::string()) {
+    LlmSettings s;
+    s.provider = provider;
+    finalize_llm(s, auth_path);
+    return s;
+}
+
+std::string upper(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    return s;
+}
+
+}  // namespace
+
+TEST(shell_resolution_prefers_the_termux_prefix_shell) {
+    Scratch prefix("termux-prefix"), bare("termux-bare"), ws("termux-ws");
+    // A $PREFIX/bin/sh that says it ran and then hands the command to the system shell.
+    prefix.write("bin/sh", "#!/bin/sh\necho termux-sh-ran\nexec /bin/sh \"$@\"\n");
+    fs::permissions(prefix.sub("bin/sh"), fs::perms::owner_all);
+    const std::string termux_sh = prefix.sub("bin/sh");
+    const std::string system_sh = proc::resolve_shell_path("");
+    CHECK(system_sh == "/system/bin/sh" || system_sh == "/bin/sh");
+
+    CHECK_EQ(proc::resolve_shell_path(prefix.str()), termux_sh);
+    CHECK_EQ(proc::resolve_shell_path(prefix.str() + "/"), termux_sh);
+    // Everywhere else the platform shell stays: a prefix without a shell, one that cannot run, a directory in its place.
+    CHECK_EQ(proc::resolve_shell_path(bare.str()), system_sh);
+    bare.write("bin/sh", "#!/bin/sh\n");  // written without the executable bit
+    CHECK_EQ(proc::resolve_shell_path(bare.str()), system_sh);
+    fs::create_directories(fs::path(bare.str()) / "dir/bin/sh");
+    CHECK_EQ(proc::resolve_shell_path(bare.str() + "/dir"), system_sh);
+
+    {
+        const ScopedEnv p("PREFIX", prefix.str());
+        CHECK_EQ(proc::shell_path(), termux_sh);  // read on every call, never cached
+        CHECK_EQ(proc::resolve_shell_path(), termux_sh);
+        const proc::Result r = proc::shell("echo hi");
+        CHECK(r.ok());
+        CHECK_EQ(r.out, std::string("termux-sh-ran\nhi\n"));
+        // shell_exec, the agent's shell tool, reaches git, clang, cmake and the rest of $PREFIX/bin the same way.
+        DeviceShell shell;
+        const tools::Workspace workspace(ws.str());
+        tools::ShellExecOptions opt;
+        opt.command = "echo from-the-tool";
+        const json::Value out = tools::shell_exec(shell, workspace, opt);
+        CHECK_EQ(out["exit_code"].as_int(), int64_t(0));
+        CHECK(contains(out["output"].as_string(), "termux-sh-ran"));
+        CHECK(contains(out["output"].as_string(), "from-the-tool"));
+    }
+    {
+        const ScopedEnv p("PREFIX", bare.str() + "/dir");  // set, but there is no shell in it
+        CHECK_EQ(proc::shell_path(), system_sh);
+    }
+    {
+        const ScopedEnv p("PREFIX", std::string());  // set to nothing
+        CHECK_EQ(proc::shell_path(), system_sh);
+    }
+    {
+        const ScopedEnv p("PREFIX", std::string(), true);  // not set at all
+        CHECK_EQ(proc::shell_path(), system_sh);
+        CHECK_EQ(proc::shell("echo hi").out, std::string("hi\n"));
+    }
+}
+
+TEST(provider_catalog_has_the_17_providers_with_endpoints_aliases_and_key_variables) {
+    NoProviderKeys clean;
+    struct Expected {
+        const char* name;
+        std::vector<std::string> aliases;
+        const char* url;
+        const char* key_env;
+        AuthKind auth;
+    };
+    const std::vector<Expected> expected = {
+        {"local", {"fenrir", "llama", "llama-server", "llamacpp", "llama.cpp"}, "http://127.0.0.1:8080/v1/chat/completions", "", AuthKind::None},
+        {"ollama", {}, "http://127.0.0.1:11434/v1/chat/completions", "", AuthKind::None},
+        {"github-copilot", {"copilot", "github"}, "https://api.githubcopilot.com/chat/completions", "GITHUB_COPILOT_TOKEN", AuthKind::OAuthCopilot},
+        {"anthropic", {"claude"}, "https://api.anthropic.com/v1/messages", "ANTHROPIC_API_KEY", AuthKind::ApiKey},
+        {"openai", {"gpt", "chatgpt"}, "https://api.openai.com/v1/chat/completions", "OPENAI_API_KEY", AuthKind::ApiKey},
+        {"gemini", {"google"}, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "GEMINI_API_KEY", AuthKind::ApiKey},
+        {"openrouter", {}, "https://openrouter.ai/api/v1/chat/completions", "OPENROUTER_API_KEY", AuthKind::ApiKey},
+        {"xai", {"grok"}, "https://api.x.ai/v1/chat/completions", "XAI_API_KEY", AuthKind::ApiKey},
+        {"deepseek", {}, "https://api.deepseek.com/v1/chat/completions", "DEEPSEEK_API_KEY", AuthKind::ApiKey},
+        {"groq", {}, "https://api.groq.com/openai/v1/chat/completions", "GROQ_API_KEY", AuthKind::ApiKey},
+        {"mistral", {}, "https://api.mistral.ai/v1/chat/completions", "MISTRAL_API_KEY", AuthKind::ApiKey},
+        {"together", {}, "https://api.together.xyz/v1/chat/completions", "TOGETHER_API_KEY", AuthKind::ApiKey},
+        {"fireworks", {}, "https://api.fireworks.ai/inference/v1/chat/completions", "FIREWORKS_API_KEY", AuthKind::ApiKey},
+        {"cerebras", {}, "https://api.cerebras.ai/v1/chat/completions", "CEREBRAS_API_KEY", AuthKind::ApiKey},
+        {"moonshot", {"kimi"}, "https://api.moonshot.ai/v1/chat/completions", "MOONSHOT_API_KEY", AuthKind::ApiKey},
+        {"zai", {"zhipu", "glm"}, "https://api.z.ai/api/paas/v4/chat/completions", "ZAI_API_KEY", AuthKind::ApiKey},
+        {"custom", {}, "", "", AuthKind::ApiKey},
+    };
+    const std::vector<ProviderInfo>& catalog = provider_catalog();
+    REQUIRE(catalog.size() == expected.size());
+    CHECK_EQ(catalog.size(), size_t(17));
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const Expected& e = expected[i];
+        const ProviderInfo& p = catalog[i];
+        CHECK_EQ(p.name, std::string(e.name));
+        CHECK_EQ(join(p.aliases, ","), join(e.aliases, ","));
+        CHECK_EQ(p.url, std::string(e.url));
+        CHECK_EQ(p.key_env, std::string(e.key_env));
+        CHECK(p.auth == e.auth);
+        CHECK(!p.display.empty());
+        CHECK_EQ(p.local_server, p.auth == AuthKind::None);
+
+        // Every spelling finds the provider, in any case and with stray spaces.
+        std::vector<std::string> spellings = e.aliases;
+        spellings.push_back(e.name);
+        for (const std::string& spelling : spellings) {
+            const ProviderInfo* found = find_provider(spelling);
+            REQUIRE(found != nullptr);
+            CHECK_EQ(found->name, p.name);
+            CHECK_EQ(canonical_provider("  " + upper(spelling) + " "), p.name);
+        }
+
+        // Its defaults become settings: endpoint, key from its variable, tool mode and model.
+        std::unique_ptr<ScopedEnv> key;
+        if (!p.key_env.empty()) key = std::make_unique<ScopedEnv>(p.key_env.c_str(), "key-of-" + p.name);
+        const LlmSettings s = provider_settings(spellings.front());
+        CHECK_EQ(s.provider, p.name);
+        CHECK_EQ(s.api_url, p.url);
+        CHECK_EQ(s.api_key, p.key_env.empty() ? std::string() : "key-of-" + p.name);
+        CHECK_EQ(s.tool_mode, p.local_server ? std::string("xml") : std::string("native"));
+        CHECK_EQ(s.model, p.default_model);
+        CHECK_EQ(s.local_server(), p.local_server);
+    }
+
+    // GitHub Copilot's endpoint is the fallback of the host the token exchange names; ollama is no longer a local alias.
+    CHECK_EQ(canonical_provider("ollama"), std::string("ollama"));
+    CHECK_EQ(canonical_provider(" Frobnicate "), std::string("frobnicate"));
+    CHECK(find_provider("frobnicate") == nullptr);
+    CHECK(find_provider("") == nullptr);
+    CHECK(find_provider("openai-compatible") == nullptr);
+    CHECK_EQ(provider_settings("local").temperature.value_or(-1), 0.2);
+    CHECK(!provider_settings("openai").temperature.has_value());
+
+    // A bare URL tells which provider it belongs to.
+    const std::pair<const char*, const char*> hosts[] = {
+        {"https://api.githubcopilot.com/chat/completions", "github-copilot"},
+        {"https://api.individual.githubcopilot.com", "github-copilot"},
+        {"https://api.anthropic.com/v1", "anthropic"},
+        {"https://openrouter.ai/api/v1", "openrouter"},
+        {"https://api.openai.com/v1", "openai"},
+        {"https://generativelanguage.googleapis.com/v1beta/openai", "gemini"},
+        {"https://api.x.ai/v1", "xai"},
+        {"https://api.deepseek.com", "deepseek"},
+        {"https://api.groq.com/openai/v1", "groq"},
+        {"https://api.mistral.ai/v1", "mistral"},
+        {"https://api.together.xyz/v1", "together"},
+        {"https://api.fireworks.ai/inference/v1", "fireworks"},
+        {"https://api.cerebras.ai/v1", "cerebras"},
+        {"https://api.moonshot.ai/v1", "moonshot"},
+        {"https://api.z.ai/api/paas/v4", "zai"},
+        {"http://127.0.0.1:11434/v1", "ollama"},
+        {"http://localhost:8080/v1", "local"},
+        {"https://llm.example.com/v1", "custom"},
+    };
+    for (const auto& [url, provider] : hosts) CHECK_EQ(infer_provider(url), std::string(provider));
+}
+
+TEST(model_specs_switch_the_provider_and_the_model_together) {
+    NoProviderKeys clean;
+    struct Case {
+        const char* spec;
+        const char* provider;
+        const char* model;
+    };
+    const Case cases[] = {
+        {"openrouter/anthropic/claude-sonnet-4.5", "openrouter", "anthropic/claude-sonnet-4.5"},
+        {"copilot/gpt-5-mini", "github-copilot", "gpt-5-mini"},
+        {"GPT/gpt-5", "openai", "gpt-5"},
+        {"ollama/llama3.2:latest", "ollama", "llama3.2:latest"},
+        {"  grok/grok-4  ", "xai", "grok-4"},
+        {"llama.cpp/qwen3-coder", "local", "qwen3-coder"},
+        {"anthropic", "anthropic", ""},
+        {"kimi", "moonshot", ""},
+        // Not a provider before the slash: a model id of the current provider (Together, Hugging Face style ids).
+        {"Qwen/Qwen2.5-Coder-32B-Instruct", "", "Qwen/Qwen2.5-Coder-32B-Instruct"},
+        {"meta-llama/Llama-3.3-70B-Instruct-Turbo", "", "meta-llama/Llama-3.3-70B-Instruct-Turbo"},
+        {"gpt-5", "", "gpt-5"},
+        {"claude-sonnet-4-5", "", "claude-sonnet-4-5"},
+    };
+    for (const Case& c : cases) {
+        const ModelSpec ms = parse_model_spec(c.spec);
+        CHECK_EQ(ms.provider, std::string(c.provider));
+        CHECK_EQ(ms.model, std::string(c.model));
+    }
+
+    Scratch home("model-specs");
+    const std::string auth = home.sub("auth.json");
+    std::string err;
+    REQUIRE(save_credential(auth, api_key_login("openai", "sk-saved", "gpt-5"), &err));
+    Config cfg;
+    cfg.auth_path = auth;
+    cfg.llm.provider = "local";
+    finalize_llm(cfg.llm, auth);
+    cfg.file_llm = cfg.llm;
+    cfg.profiles = *json::parse(R"({"fast":{"provider":"groq","model":"llama-3.1-8b-instant"}})");
+
+    // provider/model switches both and starts from the new provider's own defaults.
+    cfg.llm.api_key = "sk-of-the-old-provider";
+    cfg.llm.extra_headers.push_back({"X-Old", "header"});
+    REQUIRE(select_model(cfg, "openrouter/anthropic/claude-sonnet-4.5", &err));
+    CHECK_EQ(cfg.llm.provider, std::string("openrouter"));
+    CHECK_EQ(cfg.llm.model, std::string("anthropic/claude-sonnet-4.5"));
+    CHECK_EQ(cfg.llm.api_url, std::string("https://openrouter.ai/api/v1/chat/completions"));
+    CHECK_EQ(cfg.llm.tool_mode, std::string("native"));
+    CHECK(cfg.llm.api_key.empty());  // the old provider's key and headers do not follow
+    CHECK(cfg.llm.extra_headers.empty());
+
+    // A model alone stays with the current provider and its endpoint.
+    REQUIRE(select_model(cfg, "openai/gpt-5-codex", &err));
+    REQUIRE(select_model(cfg, "gpt-5.1", &err));
+    CHECK_EQ(cfg.llm.provider, std::string("openai"));
+    CHECK_EQ(cfg.llm.model, std::string("gpt-5.1"));
+    CHECK_EQ(cfg.llm.api_url, std::string("https://api.openai.com/v1/chat/completions"));
+    // A bare provider takes the model its login saved, else the built-in one.
+    REQUIRE(select_model(cfg, "local", &err));
+    REQUIRE(select_model(cfg, "chatgpt", &err));
+    CHECK_EQ(cfg.llm.provider, std::string("openai"));
+    CHECK_EQ(cfg.llm.model, std::string("gpt-5"));
+    REQUIRE(select_model(cfg, "copilot", &err));
+    CHECK_EQ(cfg.llm.provider, std::string("github-copilot"));
+    CHECK_EQ(cfg.llm.model, std::string("gpt-4.1"));
+    CHECK_EQ(cfg.llm.api_url, std::string("https://api.githubcopilot.com/chat/completions"));
+    CHECK_EQ(cfg.llm.tool_mode, std::string("native"));
+    REQUIRE(select_model(cfg, "ollama/qwen3:8b", &err));
+    CHECK_EQ(cfg.llm.api_url, std::string("http://127.0.0.1:11434/v1/chat/completions"));
+    CHECK_EQ(cfg.llm.tool_mode, std::string("xml"));
+
+    // A profile is chosen by name, and any later spec leaves it.
+    REQUIRE(select_model(cfg, "fast", &err));
+    CHECK_EQ(cfg.profile, std::string("fast"));
+    CHECK_EQ(cfg.llm.provider, std::string("groq"));
+    CHECK_EQ(cfg.llm.model, std::string("llama-3.1-8b-instant"));
+    REQUIRE(select_model(cfg, "zai/glm-4.6", &err));
+    CHECK(cfg.profile.empty());
+    CHECK_EQ(cfg.llm.api_url, std::string("https://api.z.ai/api/paas/v4/chat/completions"));
+
+    // Nothing to switch to leaves everything as it was.
+    const std::string before = cfg.llm.provider + "/" + cfg.llm.model;
+    CHECK(!select_model(cfg, "   ", &err));
+    CHECK(!err.empty());
+    CHECK_EQ(cfg.llm.provider + "/" + cfg.llm.model, before);
+}
+
+TEST(default_auth_path_follows_sledge_auth_xdg_and_home) {
+    Scratch home("auth-path");
+    const ScopedEnv h("HOME", home.str());
+    {
+        const ScopedEnv a("SLEDGE_AUTH", "/somewhere/else/auth.json");
+        const ScopedEnv x("XDG_CONFIG_HOME", "/xdg");
+        CHECK_EQ(default_auth_path(), std::string("/somewhere/else/auth.json"));
+    }
+    {
+        const ScopedEnv a("SLEDGE_AUTH", std::string(), true);
+        const ScopedEnv x("XDG_CONFIG_HOME", "/xdg");
+        CHECK_EQ(default_auth_path(), std::string("/xdg/sledge/auth.json"));
+    }
+    {
+        const ScopedEnv a("SLEDGE_AUTH", std::string(), true);
+        const ScopedEnv x("XDG_CONFIG_HOME", std::string(), true);
+        CHECK_EQ(default_auth_path(), home.str() + "/.config/sledge/auth.json");
+    }
+}
+
+TEST(credential_store_round_trips_with_private_permissions) {
+    Scratch home("auth-store");
+    const std::string dir = home.sub(".config/sledge");
+    const std::string path = dir + "/auth.json";
+    std::string err;
+    CHECK(!load_credential(path, "openai").has_value());
+    CHECK(load_credentials(path).empty());
+    CHECK(credentials_file_error(path).empty());  // a missing file is not a problem
+    CHECK(!remove_credential(path, "openai", &err));
+    CHECK(err.empty());  // ... and nothing to remove is not an error either
+    CHECK(!path_exists(path));
+
+    // The directory is created private (it only holds secrets), and so is the file.
+    REQUIRE(save_credential(path, api_key_login("openai", "sk-test-openai", "gpt-5"), &err));
+    CHECK_EQ(perm_bits(dir), 0700u);
+    CHECK_EQ(perm_bits(path), 0600u);
+    REQUIRE(save_credential(path, copilot_login("ghu_abc", "tid=1;exp=2", 1766400000, "https://api.individual.githubcopilot.com"), &err));
+    REQUIRE(save_credential(path, api_key_login("custom", "sk-custom", "my-model", "https://llm.example.com/v1"), &err));
+
+    // The schema on disk.
+    const json::Value root = read_json_file(path);
+    REQUIRE(root.is_object());
+    CHECK_EQ(root["openai"]["type"].as_string(), std::string("api_key"));
+    CHECK_EQ(root["openai"]["api_key"].as_string(), std::string("sk-test-openai"));
+    CHECK_EQ(root["openai"]["default_model"].as_string(), std::string("gpt-5"));
+    CHECK(!root["openai"].contains("api_url"));  // only when there is one
+    CHECK_EQ(root["github-copilot"]["type"].as_string(), std::string("oauth_copilot"));
+    CHECK_EQ(root["github-copilot"]["github_token"].as_string(), std::string("ghu_abc"));
+    CHECK_EQ(root["github-copilot"]["copilot_token"].as_string(), std::string("tid=1;exp=2"));
+    CHECK(root["github-copilot"]["copilot_expires_at"].is_number());
+    CHECK_EQ(root["github-copilot"]["copilot_expires_at"].as_int(), int64_t(1766400000));
+    CHECK_EQ(root["github-copilot"]["api_base"].as_string(), std::string("https://api.individual.githubcopilot.com"));
+    CHECK(!root["github-copilot"].contains("api_key"));
+    CHECK(!root["github-copilot"].contains("default_model"));
+    CHECK_EQ(root["custom"]["api_url"].as_string(), std::string("https://llm.example.com/v1"));
+
+    // Reading it back keeps the order of the file and finds an entry by any spelling of the provider.
+    const std::vector<StoredCredential> all = load_credentials(path);
+    REQUIRE(all.size() == 3);
+    CHECK_EQ(all[0].provider, std::string("openai"));
+    CHECK_EQ(all[1].provider, std::string("github-copilot"));
+    CHECK_EQ(all[2].provider, std::string("custom"));
+    const auto openai = load_credential(path, "OpenAI");
+    REQUIRE(openai.has_value());
+    CHECK(!openai->oauth());
+    CHECK_EQ(openai->api_key, std::string("sk-test-openai"));
+    CHECK_EQ(openai->default_model, std::string("gpt-5"));
+    const auto copilot = load_credential(path, "copilot");
+    REQUIRE(copilot.has_value());
+    CHECK(copilot->oauth());
+    CHECK_EQ(copilot->provider, std::string("github-copilot"));
+    CHECK_EQ(copilot->github_token, std::string("ghu_abc"));
+    CHECK_EQ(copilot->copilot_expires_at, int64_t(1766400000));
+    CHECK_EQ(copilot->api_base, std::string("https://api.individual.githubcopilot.com"));
+
+    // A save replaces that provider's entry and keeps every entry and field this version does not know.
+    json::Value edited = read_json_file(path);
+    edited.set("_note", "keep me");
+    edited["openai"].set("future_field", 7);
+    home.write(".config/sledge/auth.json", edited.dump(2));
+    ::chmod(path.c_str(), 0644);  // whatever the file had become, a save makes it private again
+    REQUIRE(save_credential(path, api_key_login("openai", "sk-rotated"), &err));
+    const json::Value after = read_json_file(path);
+    CHECK_EQ(after["openai"]["api_key"].as_string(), std::string("sk-rotated"));
+    CHECK(!after["openai"].contains("default_model"));
+    CHECK_EQ(after["openai"]["future_field"].as_int(), int64_t(7));
+    CHECK_EQ(after["_note"].as_string(), std::string("keep me"));
+    CHECK_EQ(after["github-copilot"]["github_token"].as_string(), std::string("ghu_abc"));
+    CHECK_EQ(after.as_object().size(), size_t(4));
+    CHECK_EQ(after.as_object()[0].key, std::string("openai"));
+    CHECK_EQ(perm_bits(path), 0600u);
+    CHECK(list_directory(dir) == std::vector<std::string>{"auth.json"});  // the temporary file is gone
+
+    // An existing directory keeps its permissions (it may hold config.json too); the file is private all the same.
+    const std::string shared = home.sub("shared");
+    fs::create_directories(shared);
+    ::chmod(shared.c_str(), 0755);
+    REQUIRE(save_credential(shared + "/auth.json", api_key_login("groq", "gsk-1"), &err));
+    CHECK_EQ(perm_bits(shared), 0755u);
+    CHECK_EQ(perm_bits(shared + "/auth.json"), 0600u);
+
+    // An entry written under an alias is found, replaced in place and removed by any spelling.
+    home.write(".config/sledge/auth.json", R"({"claude":{"type":"api_key","api_key":"sk-ant-old"},"GPT":{"api_key":"sk-gpt"}})");
+    REQUIRE(load_credential(path, "anthropic").has_value());
+    CHECK_EQ(load_credential(path, "anthropic")->api_key, std::string("sk-ant-old"));
+    REQUIRE(load_credential(path, "openai").has_value());
+    CHECK_EQ(load_credential(path, "openai")->type, std::string("api_key"));  // no "type": a key
+    REQUIRE(save_credential(path, api_key_login("anthropic", "sk-ant-new"), &err));
+    const json::Value aliased = read_json_file(path);
+    CHECK(aliased.contains("claude"));
+    CHECK(!aliased.contains("anthropic"));
+    CHECK_EQ(aliased["claude"]["api_key"].as_string(), std::string("sk-ant-new"));
+    CHECK(remove_credential(path, "anthropic", &err));
+    CHECK(!read_json_file(path).contains("claude"));
+    CHECK(!remove_credential(path, "claude", &err));
+    CHECK(err.empty());
+
+    // Entries from older or hand-edited files: no type with a GitHub token is a Copilot login, unknown types and
+    // non-objects are ignored.
+    home.write(".config/sledge/auth.json",
+               R"({"github-copilot":{"github_token":"ghu_x"},"openai":{"type":"magic","api_key":"k"},"groq":"nope"})");
+    REQUIRE(load_credential(path, "github-copilot").has_value());
+    CHECK(load_credential(path, "github-copilot")->oauth());
+    CHECK(!load_credential(path, "openai").has_value());
+    CHECK(!load_credential(path, "groq").has_value());
+    CHECK_EQ(load_credentials(path).size(), size_t(1));
+
+    // Removing a login leaves the others and an empty file is fine to start from.
+    REQUIRE(save_credential(path, api_key_login("mistral", "m-key"), &err));
+    CHECK(remove_credential(path, "github-copilot", &err));
+    CHECK(!load_credential(path, "github-copilot").has_value());
+    CHECK(load_credential(path, "mistral").has_value());
+    home.write(".config/sledge/auth.json", "");
+    CHECK(credentials_file_error(path).empty());
+    REQUIRE(save_credential(path, api_key_login("xai", "x-key"), &err));
+    CHECK_EQ(load_credentials(path).size(), size_t(1));
+}
+
+TEST(credential_store_refuses_to_overwrite_a_file_it_cannot_read) {
+    Scratch home("auth-corrupt");
+    const std::string path = home.sub("auth.json");
+    std::string err;
+    for (const char* text : {"{not json", "[1,2,3]", "\"just a string\""}) {
+        home.write("auth.json", text);
+        CHECK(contains(credentials_file_error(path), "is not a JSON object"));
+        CHECK(load_credentials(path).empty());
+        CHECK(!load_credential(path, "openai").has_value());
+        err.clear();
+        CHECK(!save_credential(path, api_key_login("openai", "k"), &err));
+        CHECK(contains(err, path));
+        CHECK_EQ(*read_text_file(path), std::string(text));  // the logins that may be in there are not lost
+        err.clear();
+        CHECK(!remove_credential(path, "openai", &err));
+        CHECK(!err.empty());
+        CHECK_EQ(*read_text_file(path), std::string(text));
+    }
+}
+
+TEST(api_key_resolution_prefers_the_explicit_key_then_the_environment_then_the_saved_login) {
+    NoProviderKeys clean;
+    Scratch home("auth-keys");
+    const std::string path = home.sub("auth.json");
+    std::string err;
+    REQUIRE(save_credential(path, api_key_login("openai", "sk-stored", "gpt-5"), &err));
+    REQUIRE(save_credential(path, api_key_login("custom", "ck-stored", "my-model", "https://llm.example.com/v1"), &err));
+
+    // Only the saved login: it is used, and so is the model that was saved with it.
+    std::string source;
+    LlmSettings s = provider_settings("openai", path);
+    CHECK_EQ(resolve_api_key(s, &source), std::string("sk-stored"));
+    CHECK_EQ(source, std::string("auth.json"));
+    CHECK_EQ(s.model, std::string("gpt-5"));
+    const ResolvedAuth stored = resolve_auth(s);
+    CHECK(stored.ok);
+    CHECK_EQ(stored.api_key, std::string("sk-stored"));
+    CHECK_EQ(stored.source, std::string("auth.json"));
+    CHECK(stored.api_url.empty());  // an API-key provider's endpoint does not change
+    CHECK(stored.headers.empty());
+    CHECK_EQ(with_auth(s, stored).api_key, std::string("sk-stored"));
+    CHECK_EQ(with_auth(s, stored).api_url, s.api_url);
+
+    {
+        // The provider's variable beats the file, whether or not finalize_llm has run.
+        const ScopedEnv key("OPENAI_API_KEY", "sk-env");
+        const LlmSettings e = provider_settings("openai", path);
+        CHECK_EQ(resolve_api_key(e, &source), std::string("sk-env"));
+        CHECK_EQ(source, std::string("env"));
+        LlmSettings raw;
+        raw.provider = "openai";
+        raw.auth_path = path;
+        CHECK_EQ(resolve_api_key(raw, &source), std::string("sk-env"));
+        CHECK_EQ(source, std::string("env"));
+        // An explicit key (config file, profile, --api-key, SLEDGE_API_KEY) beats both.
+        LlmSettings explicit_key = provider_settings("openai", path);
+        explicit_key.api_key = "sk-explicit";
+        CHECK_EQ(resolve_api_key(explicit_key, &source), std::string("sk-explicit"));
+        CHECK_EQ(source, std::string("config"));
+    }
+    {
+        // The variable can be named by the config.
+        const ScopedEnv mine("MY_OPENAI_KEY", "sk-mine");
+        LlmSettings named;
+        named.provider = "openai";
+        named.api_key_env = "MY_OPENAI_KEY";
+        finalize_llm(named, path);
+        CHECK_EQ(resolve_api_key(named, &source), std::string("sk-mine"));
+        CHECK_EQ(source, std::string("env"));
+    }
+
+    // Nothing anywhere, a login of another provider, and settings that are not given the file: no key.
+    CHECK(resolve_api_key(provider_settings("groq", path), &source).empty());
+    CHECK_EQ(source, std::string("none"));
+    CHECK(resolve_api_key(provider_settings("openai"), &source).empty());
+    CHECK_EQ(source, std::string("none"));
+    CHECK(resolve_api_key(provider_settings("local", path), &source).empty());
+
+    // A custom endpoint lives only in the file; --api-url still wins over the saved one.
+    const LlmSettings custom = provider_settings("custom", path);
+    CHECK_EQ(custom.api_url, std::string("https://llm.example.com/v1/chat/completions"));
+    CHECK_EQ(custom.model, std::string("my-model"));
+    CHECK_EQ(resolve_api_key(custom), std::string("ck-stored"));
+    LlmSettings pinned;
+    pinned.provider = "custom";
+    pinned.api_url = "http://127.0.0.1:9/v1";
+    finalize_llm(pinned, path);
+    CHECK_EQ(pinned.api_url, std::string("http://127.0.0.1:9/v1/chat/completions"));
+    CHECK_EQ(pinned.model, std::string("my-model"));
+    LlmSettings named_model;
+    named_model.provider = "openai";
+    named_model.model = "o3";
+    finalize_llm(named_model, path);
+    CHECK_EQ(named_model.model, std::string("o3"));  // --model beats the saved default
+
+    // The resolved key reaches the wire as the provider's own header.
+    CHECK_EQ(http::find_header(ag::LlmClient(with_auth(s, stored)).request_headers(false), "Authorization"), std::string("Bearer sk-stored"));
+    REQUIRE(save_credential(path, api_key_login("anthropic", "sk-ant-stored"), &err));
+    const LlmSettings claude = provider_settings("anthropic", path);
+    const http::Headers claude_headers = ag::LlmClient(with_auth(claude, resolve_auth(claude))).request_headers(false);
+    CHECK_EQ(http::find_header(claude_headers, "x-api-key"), std::string("sk-ant-stored"));
+    CHECK(http::find_header(claude_headers, "Authorization").empty());
+}
+
+TEST(provider_statuses_report_oauth_api_key_env_and_none) {
+    NoProviderKeys clean;
+    Scratch home("auth-status");
+    const std::string path = home.sub("auth.json");
+    std::string err;
+    REQUIRE(save_credential(path, api_key_login("openai", "sk-1", "gpt-5"), &err));
+    REQUIRE(save_credential(path, copilot_login("ghu_1", "tid=1", 4102444800, "https://api.individual.githubcopilot.com"), &err));
+    REQUIRE(save_credential(path, api_key_login("custom", "k", "", "https://llm.example.com/v1"), &err));
+    REQUIRE(save_credential(path, api_key_login("anthropic", "sk-ant-saved"), &err));
+    const ScopedEnv anthropic_env("ANTHROPIC_API_KEY", "sk-ant-env");
+    const ScopedEnv groq_env("GROQ_API_KEY", "gsk-env");
+
+    const std::vector<ProviderStatus> statuses = provider_statuses(path);
+    REQUIRE(statuses.size() == 17);
+    const auto find = [&](const char* name) -> const ProviderStatus& {
+        for (const ProviderStatus& st : statuses) {
+            if (st.info->name == name) return st;
+        }
+        return statuses.front();
+    };
+    for (size_t i = 0; i < statuses.size(); ++i) CHECK_EQ(statuses[i].info->name, provider_catalog()[i].name);  // catalog order
+    CHECK_EQ(find("local").auth, std::string("none"));
+    CHECK_EQ(find("ollama").auth, std::string("none"));
+    CHECK_EQ(find("github-copilot").auth, std::string("oauth"));
+    CHECK(find("github-copilot").stored);
+    CHECK_EQ(find("github-copilot").endpoint, std::string("https://api.individual.githubcopilot.com/chat/completions"));
+    CHECK_EQ(find("openai").auth, std::string("api_key"));
+    CHECK(find("openai").stored);
+    CHECK(!find("openai").env_set);
+    CHECK_EQ(find("openai").model, std::string("gpt-5"));  // the saved default model
+    CHECK_EQ(find("mistral").model, std::string("mistral-large-latest"));
+    CHECK_EQ(find("anthropic").auth, std::string("env"));  // the variable is what a request uses
+    CHECK(find("anthropic").stored);
+    CHECK(find("anthropic").env_set);
+    CHECK_EQ(find("groq").auth, std::string("env"));
+    CHECK(!find("groq").stored);
+    CHECK_EQ(find("mistral").auth, std::string("none"));
+    CHECK(!find("mistral").stored);
+    CHECK_EQ(find("custom").auth, std::string("api_key"));
+    CHECK_EQ(find("custom").endpoint, std::string("https://llm.example.com/v1/chat/completions"));
+    CHECK_EQ(find("xai").endpoint, std::string("https://api.x.ai/v1/chat/completions"));
+
+    // Without a file only the environment counts.
+    const std::vector<ProviderStatus> bare = provider_statuses(std::string());
+    REQUIRE(bare.size() == 17);
+    for (const ProviderStatus& st : bare) {
+        const bool env = st.info->name == "anthropic" || st.info->name == "groq";
+        CHECK_EQ(st.auth, env ? std::string("env") : std::string("none"));
+        CHECK(!st.stored);
+    }
+}
+
+TEST(hidden_line_reads_pipes_and_turns_terminal_echo_off) {
+    // A pipe or a file is read like any other line.
+    int fds[2] = {-1, -1};
+    REQUIRE(::pipe(fds) == 0);
+    const std::string data = "first line\nsecret-key\nno newline at the end";
+    REQUIRE(::write(fds[1], data.data(), data.size()) == static_cast<ssize_t>(data.size()));
+    ::close(fds[1]);
+    CHECK_EQ(term::read_line(fds[0]).value_or("<none>"), std::string("first line"));
+    CHECK_EQ(term::read_line_hidden(fds[0]).value_or("<none>"), std::string("secret-key"));
+    CHECK_EQ(term::read_line_hidden(fds[0]).value_or("<none>"), std::string("no newline at the end"));
+    CHECK(!term::read_line_hidden(fds[0]).has_value());  // end of input
+    ::close(fds[0]);
+
+    // On a terminal the echo is off while the key is typed and back on afterwards.
+    const int master = ::posix_openpt(O_RDWR | O_NOCTTY);
+    if (master < 0) return;  // no pseudo-terminals here
+    if (::grantpt(master) != 0 || ::unlockpt(master) != 0 || !::ptsname(master)) {
+        ::close(master);
+        return;
+    }
+    const int slave = ::open(::ptsname(master), O_RDWR | O_NOCTTY);
+    if (slave < 0) {
+        ::close(master);
+        return;
+    }
+    termios before{};
+    REQUIRE(::tcgetattr(slave, &before) == 0);
+    CHECK((before.c_lflag & ECHO) != 0);
+
+    std::optional<std::string> typed;
+    std::thread reader([&] { typed = term::read_line_hidden(slave); });
+    bool quiet = false;
+    for (int i = 0; i < 300 && !quiet; ++i) {
+        termios now{};
+        if (::tcgetattr(slave, &now) == 0 && (now.c_lflag & ECHO) == 0) {
+            quiet = true;
+        } else {
+            sleep_ms(10);
+        }
+    }
+    CHECK(quiet);  // echo went off while the line is read
+    const std::string line = "hunter2\n";
+    CHECK(::write(master, line.data(), line.size()) == static_cast<ssize_t>(line.size()));
+    reader.join();
+    CHECK_EQ(typed.value_or("<none>"), std::string("hunter2"));
+    termios after{};
+    REQUIRE(::tcgetattr(slave, &after) == 0);
+    CHECK((after.c_lflag & ECHO) != 0);  // restored
+    // Nothing was echoed back to the screen.
+    pollfd pfd{master, POLLIN, 0};
+    if (::poll(&pfd, 1, 100) > 0 && (pfd.revents & POLLIN)) {
+        char buf[256];
+        const ssize_t n = ::read(master, buf, sizeof(buf));
+        CHECK(n <= 0 || !contains(std::string(buf, static_cast<size_t>(n)), "hunter2"));
+    }
+    ::close(slave);
+    ::close(master);
+}
+
+// ---- GitHub Copilot: device sign-in, token exchange and renewal, chat and model listing against a mock GitHub ------------
+
+namespace {
+
+// A loopback stand-in for GitHub: the device sign-in (RFC 8628), the Copilot token exchange, and Copilot's own chat and
+// models endpoints (the exchange names this server as `endpoints.api`).
+struct MockGitHub {
+    TestServer ts;
+    std::mutex mu;
+    std::vector<http::Request> device_requests, poll_requests, exchange_requests, chat_requests, model_requests;
+
+    // What it answers; change under configure() once the server runs.
+    std::vector<std::string> poll_replies;  // one JSON body per poll, the last one repeats
+    int device_status = 200;
+    std::string device_body;  // empty: a valid device-code answer
+    int device_expires_in = 900;
+    int device_interval = 1;
+    int exchange_status = 200;
+    std::string exchange_body;  // empty: a valid token answer
+    int64_t token_lifetime_sec = 1800;
+    bool send_expires_at = true;
+    bool send_endpoint = true;
+    int reject_next_chats = 0;  // that many chat requests get a 401
+    std::string models_body = R"({"data":[]})";
+
+    template <typename F>
+    void configure(F&& change) {
+        std::lock_guard<std::mutex> lock(mu);
+        change();
+    }
+
+    std::string base() const { return ts.url(""); }
+    GitHubEndpoints endpoints() const {
+        GitHubEndpoints g;
+        g.web = base();
+        g.api = base();
+        return g;
+    }
+    std::vector<http::Request> seen(const std::vector<http::Request>& list) {
+        std::lock_guard<std::mutex> lock(mu);
+        return list;
+    }
+    size_t exchanges() { return seen(exchange_requests).size(); }
+
+    bool start() {
+        ts.server.route("POST", "/login/device/code", [this](const http::Request& req, http::ResponseWriter& w) {
+            int status;
+            std::string body;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                device_requests.push_back(req);
+                status = device_status;
+                body = device_body.empty() ? json::obj({{"device_code", "dev-code-1"},
+                                                        {"user_code", "ABCD-1234"},
+                                                        {"verification_uri", "https://github.com/login/device"},
+                                                        {"expires_in", device_expires_in},
+                                                        {"interval", device_interval}})
+                                                 .dump()
+                                           : device_body;
+            }
+            w.send(status, "application/json", body);
+        });
+        ts.server.route("POST", "/login/oauth/access_token", [this](const http::Request& req, http::ResponseWriter& w) {
+            std::string reply;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                const size_t n = poll_requests.size();
+                poll_requests.push_back(req);
+                reply = poll_replies.empty() ? std::string("{}") : poll_replies[std::min(n, poll_replies.size() - 1)];
+            }
+            w.send_json(200, reply);
+        });
+        ts.server.route("GET", "/copilot_internal/v2/token", [this](const http::Request& req, http::ResponseWriter& w) {
+            int status;
+            std::string body;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                exchange_requests.push_back(req);
+                status = exchange_status;
+                body = exchange_body;
+                if (body.empty() && status == 200) {
+                    json::Value v = json::obj({{"token", "copilot-token-" + std::to_string(exchange_requests.size())},
+                                               {"refresh_in", 1500}});
+                    if (send_expires_at) v.set("expires_at", wall_ms() / 1000 + token_lifetime_sec);
+                    if (send_endpoint) v.set("endpoints", json::obj({{"api", base()}}));
+                    body = v.dump();
+                } else if (body.empty()) {
+                    body = R"({"message":"Bad credentials"})";
+                }
+            }
+            w.send(status, "application/json", body);
+        });
+        ts.server.route("POST", "/chat/completions", [this](const http::Request& req, http::ResponseWriter& w) {
+            bool reject = false;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                chat_requests.push_back(req);
+                if (reject_next_chats > 0) {
+                    --reject_next_chats;
+                    reject = true;
+                }
+            }
+            if (reject) {
+                w.send_json(401, R"({"error":{"message":"token expired","code":"unauthorized"}})");
+                return;
+            }
+            text_reply("Hello from Copilot.")(w);
+        });
+        ts.server.route("GET", "/models", [this](const http::Request& req, http::ResponseWriter& w) {
+            std::string body;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                model_requests.push_back(req);
+                body = models_body;
+            }
+            w.send_json(200, body);
+        });
+        return ts.start();
+    }
+};
+
+// The headers Copilot refuses requests without.
+void check_copilot_headers(const http::Headers& headers) {
+    CHECK_EQ(http::find_header(headers, "Editor-Version"), std::string("vscode/1.100.0"));
+    CHECK_EQ(http::find_header(headers, "Editor-Plugin-Version"), std::string("copilot-chat/0.26.7"));
+    CHECK_EQ(http::find_header(headers, "Copilot-Integration-Id"), std::string("vscode-chat"));
+    CHECK_EQ(http::find_header(headers, "Openai-Intent"), std::string("conversation-panel"));
+    CHECK_EQ(http::find_header(headers, "User-Agent"), std::string("GitHubCopilotChat/0.26.7"));
+}
+
+// Runs `fn` with standard output redirected into a file; returns what it printed.
+std::string capture_stdout(const std::function<void()>& fn) {
+    Scratch dir("capture");
+    std::fflush(stdout);
+    const int saved = ::dup(STDOUT_FILENO);
+    const int fd = ::open(dir.sub("out.txt").c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (saved < 0 || fd < 0) return std::string();
+    ::dup2(fd, STDOUT_FILENO);
+    ::close(fd);
+    fn();
+    std::fflush(stdout);
+    ::dup2(saved, STDOUT_FILENO);
+    ::close(saved);
+    return read_text_file(dir.sub("out.txt")).value_or(std::string());
+}
+
+}  // namespace
+
+TEST(copilot_device_flow_signs_in_exchanges_and_saves_both_tokens) {
+    NoProviderKeys clean;
+    Scratch home("copilot-login");
+    const std::string path = home.sub(".config/sledge/auth.json");
+    MockGitHub gh;
+    // authorization_pending, then slow_down (GitHub asks for a 6 s interval), then the token.
+    gh.poll_replies = {R"({"error":"authorization_pending"})", R"({"error":"slow_down","interval":6})",
+                       R"({"access_token":"ghu_login_token","token_type":"bearer","scope":"read:user"})"};
+    REQUIRE(gh.start());
+    forget_copilot_sessions();
+
+    CopilotLoginOptions opt;
+    opt.github = gh.endpoints();
+    DeviceCode shown;
+    std::vector<int64_t> waits;
+    opt.on_code = [&](const DeviceCode& dc) { shown = dc; };
+    opt.wait = [&](int64_t ms) {
+        waits.push_back(ms);
+        return true;
+    };
+    const int64_t before = wall_ms() / 1000;
+    const CopilotLoginResult r = copilot_device_login(path, opt);
+    CHECK(r.ok);
+    CHECK(!r.cancelled);
+    CHECK(r.error.empty());
+    CHECK_EQ(shown.user_code, std::string("ABCD-1234"));
+    CHECK_EQ(shown.verification_uri, std::string("https://github.com/login/device"));
+    CHECK_EQ(shown.device_code, std::string("dev-code-1"));
+    CHECK_EQ(shown.interval, 1);
+    CHECK_EQ(shown.expires_in, 900);
+    // It waits `interval` seconds before every poll, and the slow_down answer raises the interval.
+    CHECK((waits == std::vector<int64_t>{1000, 1000, 6000}));
+
+    // What GitHub was sent: the client id and scope, then the device code with the RFC 8628 grant type.
+    const std::vector<http::Request> device = gh.seen(gh.device_requests);
+    REQUIRE(device.size() == 1);
+    CHECK_EQ(device[0].method, std::string("POST"));
+    CHECK(contains(device[0].body, "client_id=Iv1.b507a08c87ecfe98"));
+    CHECK(contains(device[0].body, "scope=read%3Auser"));
+    CHECK_EQ(device[0].header("Accept"), std::string("application/json"));
+    CHECK(contains(device[0].header("Content-Type"), "application/x-www-form-urlencoded"));
+    const std::vector<http::Request> polls = gh.seen(gh.poll_requests);
+    REQUIRE(polls.size() == 3);
+    for (const http::Request& p : polls) {
+        CHECK(contains(p.body, "client_id=Iv1.b507a08c87ecfe98"));
+        CHECK(contains(p.body, "device_code=dev-code-1"));
+        CHECK(contains(p.body, "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"));
+        CHECK_EQ(p.header("Accept"), std::string("application/json"));
+    }
+    // The GitHub token is exchanged at once, with the headers the exchange wants.
+    const std::vector<http::Request> exchanges = gh.seen(gh.exchange_requests);
+    REQUIRE(exchanges.size() == 1);
+    CHECK_EQ(exchanges[0].method, std::string("GET"));
+    CHECK_EQ(exchanges[0].header("Authorization"), std::string("token ghu_login_token"));
+    CHECK_EQ(exchanges[0].header("Accept"), std::string("application/json"));
+    CHECK_EQ(exchanges[0].header("User-Agent"), std::string("GitHubCopilotChat/0.26.7"));
+    CHECK_EQ(exchanges[0].header("Editor-Version"), std::string("vscode/1.100.0"));
+
+    // Both tokens are in auth.json, in the documented schema, readable by the user alone.
+    CHECK_EQ(r.credential.github_token, std::string("ghu_login_token"));
+    CHECK_EQ(r.credential.copilot_token, std::string("copilot-token-1"));
+    CHECK_EQ(r.credential.api_base, gh.base());
+    const json::Value root = read_json_file(path);
+    CHECK_EQ(root["github-copilot"]["type"].as_string(), std::string("oauth_copilot"));
+    CHECK_EQ(root["github-copilot"]["github_token"].as_string(), std::string("ghu_login_token"));
+    CHECK_EQ(root["github-copilot"]["copilot_token"].as_string(), std::string("copilot-token-1"));
+    CHECK_EQ(root["github-copilot"]["api_base"].as_string(), gh.base());
+    CHECK(root["github-copilot"]["copilot_expires_at"].as_int() >= before + 1700);
+    CHECK(root["github-copilot"]["copilot_expires_at"].as_int() <= wall_ms() / 1000 + 1800);
+    CHECK_EQ(perm_bits(path), 0600u);
+    CHECK_EQ(perm_bits(parent_path(path)), 0700u);
+
+    // Signing in again keeps the model that was chosen with the earlier login.
+    StoredCredential chosen = *load_credential(path, "github-copilot");
+    chosen.default_model = "gpt-5-mini";
+    std::string err;
+    REQUIRE(save_credential(path, chosen, &err));
+    gh.configure([&] { gh.poll_replies = {R"({"access_token":"ghu_second","token_type":"bearer"})"}; });
+    const CopilotLoginResult again = copilot_device_login(path, opt);
+    CHECK(again.ok);
+    CHECK_EQ(load_credential(path, "github-copilot")->github_token, std::string("ghu_second"));
+    CHECK_EQ(load_credential(path, "github-copilot")->default_model, std::string("gpt-5-mini"));
+}
+
+TEST(copilot_device_flow_prints_where_to_go_and_the_code) {
+    NoProviderKeys clean;
+    Scratch home("copilot-prompt");
+    MockGitHub gh;
+    gh.poll_replies = {R"({"access_token":"ghu_x","token_type":"bearer"})"};
+    REQUIRE(gh.start());
+    forget_copilot_sessions();
+    CopilotLoginOptions opt;
+    opt.github = gh.endpoints();
+    opt.wait = [](int64_t) { return true; };  // no on_code: the default message goes to standard output
+    CopilotLoginResult r;
+    const std::string printed = capture_stdout([&] { r = copilot_device_login(home.sub("auth.json"), opt); });
+    CHECK(r.ok);
+    CHECK_EQ(printed, std::string("Open https://github.com/login/device and enter code: ABCD-1234\n"));
+}
+
+TEST(copilot_device_flow_reports_every_way_it_can_end) {
+    NoProviderKeys clean;
+    const std::string approved = R"({"access_token":"ghu_ok","token_type":"bearer"})";
+    struct Scenario {
+        const char* name;
+        std::vector<std::string> polls;
+        int device_status;
+        std::string device_body;
+        int device_expires_in;
+        int exchange_status;
+        const char* error_has;
+        size_t polls_made;
+    };
+    const std::vector<Scenario> scenarios = {
+        {"denied in the browser", {R"({"error":"authorization_pending"})", R"({"error":"access_denied"})"}, 200, "", 900, 200, "denied", 2},
+        {"code expired at GitHub", {R"({"error":"expired_token"})"}, 200, "", 900, 200, "expired", 1},
+        {"error with a description",
+         {R"({"error":"incorrect_client_credentials","error_description":"The client_id is bad"})"}, 200, "", 900, 200,
+         "incorrect_client_credentials", 1},
+        {"never approved", {R"({"error":"authorization_pending"})"}, 200, "", 2, 200, "expired before it was approved", 2},
+        {"device flow switched off", {}, 404,
+         R"({"error":"device_flow_disabled","error_description":"Device Flow must be explicitly enabled"})", 900, 200,
+         "device_flow_disabled", 0},
+        {"gateway error instead of a code", {}, 502, "Bad gateway", 900, 200, "did not hand out a sign-in code", 0},
+        {"approved without a token", {R"({"token_type":"bearer"})"}, 200, "", 900, 200, "sent no access token", 1},
+        {"GitHub keeps failing", {"<html>502</html>", "<html>502</html>", "<html>502</html>", "<html>502</html>"}, 200, "", 900, 200,
+         "stopped answering", 4},
+        {"no Copilot plan", {approved}, 200, "", 900, 403, "no GitHub Copilot access", 1},
+        {"token exchange refused", {approved}, 200, "", 900, 401, "did not accept", 1},
+    };
+    for (const Scenario& sc : scenarios) {
+        Scratch home("copilot-end");
+        const std::string path = home.sub("auth.json");
+        MockGitHub gh;
+        gh.poll_replies = sc.polls;
+        gh.device_status = sc.device_status;
+        gh.device_body = sc.device_body;
+        gh.device_expires_in = sc.device_expires_in;
+        gh.exchange_status = sc.exchange_status;
+        REQUIRE(gh.start());
+        forget_copilot_sessions();
+        CopilotLoginOptions opt;
+        opt.github = gh.endpoints();
+        opt.on_code = [](const DeviceCode&) {};
+        opt.wait = [](int64_t) { return true; };
+        const CopilotLoginResult r = copilot_device_login(path, opt);
+        if (r.ok || r.cancelled || !contains(r.error, sc.error_has) || gh.seen(gh.poll_requests).size() != sc.polls_made) {
+            sledge_test::report(__FILE__, __LINE__,
+                                std::string("scenario '") + sc.name + "': ok=" + (r.ok ? "yes" : "no") + " error=\"" + r.error +
+                                    "\" polls=" + std::to_string(gh.seen(gh.poll_requests).size()));
+        }
+        CHECK(!path_exists(path));  // nothing is saved unless the whole sign-in worked
+    }
+
+    // One garbled answer in the middle of the wait is a blip, not the end of the sign-in.
+    {
+        Scratch home("copilot-blip");
+        MockGitHub gh;
+        gh.poll_replies = {"<html>502</html>", R"({"error":"authorization_pending"})", approved};
+        REQUIRE(gh.start());
+        forget_copilot_sessions();
+        CopilotLoginOptions opt;
+        opt.github = gh.endpoints();
+        opt.on_code = [](const DeviceCode&) {};
+        opt.wait = [](int64_t) { return true; };
+        const CopilotLoginResult r = copilot_device_login(home.sub("auth.json"), opt);
+        CHECK(r.ok);
+        CHECK_EQ(gh.seen(gh.poll_requests).size(), size_t(3));
+    }
+
+    // Ctrl+C: a wait that is cut short, or the cancel flag, ends the sign-in without a token and without a file.
+    {
+        Scratch home("copilot-cancel");
+        MockGitHub gh;
+        gh.poll_replies = {approved};
+        REQUIRE(gh.start());
+        forget_copilot_sessions();
+        CopilotLoginOptions opt;
+        opt.github = gh.endpoints();
+        opt.on_code = [](const DeviceCode&) {};
+        opt.wait = [](int64_t) { return false; };
+        CopilotLoginResult r = copilot_device_login(home.sub("auth.json"), opt);
+        CHECK(r.cancelled);
+        CHECK(!r.ok);
+        CHECK_EQ(gh.seen(gh.poll_requests).size(), size_t(0));
+
+        std::atomic<bool> interrupted{false};
+        CopilotLoginOptions flagged;
+        flagged.github = gh.endpoints();
+        flagged.cancel = &interrupted;
+        flagged.on_code = [&](const DeviceCode&) { interrupted.store(true); };  // the user presses Ctrl+C right away
+        const int64_t start = monotonic_ms();
+        r = copilot_device_login(home.sub("auth.json"), flagged);
+        CHECK(r.cancelled);
+        CHECK(!r.ok);
+        CHECK(monotonic_ms() - start < 1500);  // the default wait is cut short at once, not slept through
+        CHECK_EQ(gh.seen(gh.poll_requests).size(), size_t(0));
+        CHECK(!path_exists(home.sub("auth.json")));
+    }
+}
+
+TEST(copilot_token_is_renewed_when_missing_or_about_to_expire_and_saved_back) {
+    NoProviderKeys clean;
+    Scratch home("copilot-refresh");
+    const std::string path = home.sub("auth.json");
+    MockGitHub gh;
+    REQUIRE(gh.start());
+    forget_copilot_sessions();
+    const int64_t now = wall_ms() / 1000;
+    std::string err;
+    const auto store = [&](const std::string& copilot_token, int64_t expires_at) {
+        REQUIRE(save_credential(path, copilot_login("ghu_stored", copilot_token, expires_at, gh.base(), "gpt-5-mini"), &err));
+        forget_copilot_sessions();  // as in a new process
+    };
+    // Good for an hour: used as it is.
+    store("stored-token", now + 3600);
+    LlmSettings s = provider_settings("github-copilot", path);
+    s.github = gh.endpoints();
+    CHECK_EQ(s.model, std::string("gpt-5-mini"));  // the model saved with the login
+    ResolvedAuth a = resolve_auth(s);
+    CHECK(a.ok);
+    CHECK_EQ(a.api_key, std::string("stored-token"));
+    CHECK_EQ(a.api_url, gh.base() + "/chat/completions");  // endpoints.api + /chat/completions
+    CHECK_EQ(a.source, std::string("auth.json"));
+    check_copilot_headers(a.headers);
+    CHECK_EQ(gh.exchanges(), size_t(0));
+
+    // Expired: exchanged for a new one, and the new one is written back next to the GitHub token.
+    store("expired-token", now - 10);
+    a = resolve_auth(s);
+    CHECK(a.ok);
+    CHECK_EQ(a.api_key, std::string("copilot-token-1"));
+    REQUIRE(gh.exchanges() == 1);
+    const http::Request ex = gh.seen(gh.exchange_requests)[0];
+    CHECK_EQ(ex.header("Authorization"), std::string("token ghu_stored"));
+    CHECK_EQ(ex.header("Accept"), std::string("application/json"));
+    CHECK_EQ(ex.header("User-Agent"), std::string("GitHubCopilotChat/0.26.7"));
+    CHECK_EQ(ex.path, std::string("/copilot_internal/v2/token"));
+    auto saved = load_credential(path, "github-copilot");
+    REQUIRE(saved.has_value());
+    CHECK_EQ(saved->copilot_token, std::string("copilot-token-1"));
+    CHECK(saved->copilot_expires_at >= now + 1700);
+    CHECK_EQ(saved->github_token, std::string("ghu_stored"));
+    CHECK_EQ(saved->default_model, std::string("gpt-5-mini"));
+    CHECK_EQ(saved->api_base, gh.base());
+    CHECK_EQ(perm_bits(path), 0600u);
+    // The renewed token is used without another exchange, by this process and by the next one.
+    CHECK_EQ(resolve_auth(s).api_key, std::string("copilot-token-1"));
+    forget_copilot_sessions();
+    CHECK_EQ(resolve_auth(s).api_key, std::string("copilot-token-1"));
+    CHECK_EQ(gh.exchanges(), size_t(1));
+
+    // Within 120 s of expiring counts as expired; a few minutes of life left does not.
+    CHECK_EQ(kCopilotRefreshMarginSec, 120);
+    store("nearly-expired", now + 100);
+    CHECK_EQ(resolve_auth(s).api_key, std::string("copilot-token-2"));
+    store("fresh-enough", now + 600);
+    CHECK_EQ(resolve_auth(s).api_key, std::string("fresh-enough"));
+    CHECK_EQ(gh.exchanges(), size_t(2));
+    // No token at all, and a forced renewal (what a 401 asks for).
+    {
+        StoredCredential bare = copilot_login("ghu_stored", "", 0, gh.base(), "gpt-5-mini");
+        REQUIRE(save_credential(path, bare, &err));
+        forget_copilot_sessions();
+        CHECK_EQ(resolve_auth(s).api_key, std::string("copilot-token-3"));
+    }
+    CHECK_EQ(resolve_auth(s, true).api_key, std::string("copilot-token-4"));
+    CHECK_EQ(gh.exchanges(), size_t(4));
+
+    // The exchange may leave out expires_at (refresh_in then tells) and endpoints.api (the default host).
+    gh.configure([&] {
+        gh.send_expires_at = false;
+        gh.send_endpoint = false;
+    });
+    a = resolve_auth(s, true);
+    CHECK(a.ok);
+    CHECK_EQ(a.api_url, std::string("https://api.githubcopilot.com/chat/completions"));
+    saved = load_credential(path, "github-copilot");
+    CHECK(saved->copilot_expires_at >= now + 1700 && saved->copilot_expires_at <= now + 1900);
+    CHECK_EQ(saved->api_base, std::string(kCopilotDefaultApi));
+    gh.configure([&] {
+        gh.send_expires_at = true;
+        gh.send_endpoint = true;
+    });
+
+    // $GITHUB_COPILOT_TOKEN is another login: it is exchanged on its own and the saved one is left alone.
+    {
+        const ScopedEnv env_token("GITHUB_COPILOT_TOKEN", "ghu_from_env");
+        LlmSettings e = provider_settings("github-copilot", path);
+        e.github = gh.endpoints();
+        const size_t count = gh.exchanges();
+        a = resolve_auth(e);
+        CHECK(a.ok);
+        CHECK_EQ(a.source, std::string("env"));
+        CHECK_EQ(a.api_key, "copilot-token-" + std::to_string(count + 1));
+        CHECK_EQ(gh.seen(gh.exchange_requests).back().header("Authorization"), std::string("token ghu_from_env"));
+        CHECK_EQ(resolve_auth(e).api_key, a.api_key);  // held in memory: one exchange
+        CHECK_EQ(gh.exchanges(), count + 1);
+        CHECK_EQ(load_credential(path, "github-copilot")->github_token, std::string("ghu_stored"));
+    }
+
+    // The ways it can fail say what to do about it.
+    store("expired-token", now - 10);
+    const auto failure = [&](int status) {
+        gh.configure([&] { gh.exchange_status = status; });
+        forget_copilot_sessions();
+        return resolve_auth(s);
+    };
+    a = failure(401);
+    CHECK(!a.ok);
+    CHECK(a.api_key.empty());
+    CHECK(contains(a.error, "sledge login github-copilot"));
+    a = failure(403);
+    CHECK(!a.ok);
+    CHECK(contains(a.error, "no GitHub Copilot access"));
+    a = failure(500);
+    CHECK(!a.ok);
+    CHECK(contains(a.error, "refused the Copilot token request"));
+    gh.configure([&] {
+        gh.exchange_status = 200;
+        gh.exchange_body = R"({"message":"no token for you"})";
+    });
+    forget_copilot_sessions();
+    a = resolve_auth(s);
+    CHECK(!a.ok);
+    CHECK(contains(a.error, "without a token"));
+    gh.configure([&] { gh.exchange_body.clear(); });
+    LlmSettings unreachable = s;
+    unreachable.github.api = "http://127.0.0.1:1";
+    forget_copilot_sessions();
+    a = resolve_auth(unreachable);
+    CHECK(!a.ok);
+    CHECK(contains(a.error, "cannot reach GitHub"));
+    CHECK_EQ(load_credential(path, "github-copilot")->copilot_token, std::string("expired-token"));  // nothing was overwritten
+
+    // A Copilot token without a GitHub token cannot be renewed, but works until it expires.
+    REQUIRE(save_credential(path, copilot_login("", "orphan-token", now + 3600, gh.base()), &err));
+    forget_copilot_sessions();
+    a = resolve_auth(s);
+    CHECK(a.ok);
+    CHECK_EQ(a.api_key, std::string("orphan-token"));
+    REQUIRE(save_credential(path, copilot_login("", "orphan-token", now - 10, gh.base()), &err));
+    forget_copilot_sessions();
+    a = resolve_auth(s);
+    CHECK(!a.ok);
+    CHECK(contains(a.error, "no GitHub token to renew it"));
+
+    // Not signed in at all.
+    REQUIRE(remove_credential(path, "github-copilot", &err));
+    forget_copilot_sessions();
+    a = resolve_auth(s);
+    CHECK(!a.ok);
+    CHECK(contains(a.error, "not signed in to GitHub Copilot"));
+    CHECK(contains(a.error, "sledge login github-copilot"));
+    CHECK(contains(a.error, "GITHUB_COPILOT_TOKEN"));
+
+    // with_auth: the sign-in's endpoint replaces the built-in one only, and the headers join the settings.
+    store("with-auth-token", now + 3600);
+    a = resolve_auth(s);
+    const LlmSettings live = with_auth(s, a);
+    CHECK_EQ(live.api_key, std::string("with-auth-token"));
+    CHECK_EQ(live.api_url, gh.base() + "/chat/completions");
+    check_copilot_headers(live.extra_headers);
+    LlmSettings pinned = s;
+    pinned.api_url = "http://127.0.0.1:9/chat/completions";
+    CHECK_EQ(with_auth(pinned, a).api_url, pinned.api_url);
+}
+
+TEST(copilot_chat_sends_the_required_headers_and_renews_a_rejected_token) {
+    NoProviderKeys clean;
+    Scratch home("copilot-chat");
+    const std::string path = home.sub("auth.json");
+    MockGitHub gh;
+    REQUIRE(gh.start());
+    forget_copilot_sessions();
+    const int64_t now = wall_ms() / 1000;
+    std::string err;
+    REQUIRE(save_credential(path, copilot_login("ghu_chat", "stored-token", now + 3600, gh.base(), "gpt-5-mini"), &err));
+    LlmSettings s = provider_settings("github-copilot", path);
+    s.github = gh.endpoints();
+    CHECK_EQ(s.tool_mode, std::string("native"));
+    const ag::LlmClient client(s);
+    std::vector<ag::Message> msgs;
+    msgs.push_back(user_msg("hi"));
+
+    ag::ChatResult r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK(r.error.empty());
+    CHECK_EQ(r.content, std::string("Hello from Copilot."));
+    std::vector<http::Request> chats = gh.seen(gh.chat_requests);
+    REQUIRE(chats.size() == 1);
+    CHECK_EQ(chats[0].path, std::string("/chat/completions"));  // <endpoints.api>/chat/completions
+    CHECK_EQ(chats[0].header("Authorization"), std::string("Bearer stored-token"));
+    check_copilot_headers(chats[0].headers);
+    const auto body = json::parse(chats[0].body);
+    REQUIRE(body.has_value());
+    CHECK_EQ((*body)["model"].as_string(), std::string("gpt-5-mini"));
+    CHECK((*body)["stream"].as_bool());
+    CHECK((*body).contains("max_completion_tokens"));  // Copilot refuses max_tokens for the newer models
+    CHECK(!(*body).contains("max_tokens"));
+    CHECK_EQ(gh.exchanges(), size_t(0));
+
+    // A token that Copilot rejects is renewed once and the same request is sent again.
+    gh.configure([&] { gh.reject_next_chats = 1; });
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK(r.error.empty());
+    CHECK_EQ(r.content, std::string("Hello from Copilot."));
+    chats = gh.seen(gh.chat_requests);
+    REQUIRE(chats.size() == 3);
+    CHECK_EQ(chats[1].header("Authorization"), std::string("Bearer stored-token"));
+    CHECK_EQ(chats[2].header("Authorization"), std::string("Bearer copilot-token-1"));
+    CHECK_EQ(gh.exchanges(), size_t(1));
+    CHECK_EQ(load_credential(path, "github-copilot")->copilot_token, std::string("copilot-token-1"));
+
+    // When the renewed token is refused too, the error comes back instead of a loop.
+    gh.configure([&] { gh.reject_next_chats = 100; });
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK_EQ(r.http_status, 401);
+    CHECK(contains(r.error, "token expired"));
+    CHECK_EQ(gh.seen(gh.chat_requests).size(), size_t(5));
+    CHECK_EQ(gh.exchanges(), size_t(2));
+
+    // Signed out: the request is not sent at all, and the error says how to sign in.
+    REQUIRE(remove_credential(path, "github-copilot", &err));
+    forget_copilot_sessions();
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK(contains(r.error, "sledge login github-copilot"));
+    CHECK_EQ(gh.seen(gh.chat_requests).size(), size_t(5));
+}
+
+TEST(model_listing_asks_every_provider_with_its_own_credentials) {
+    NoProviderKeys clean;
+    Scratch home("model-listing");
+    const std::string path = home.sub("auth.json");
+    std::string err;
+
+    // GitHub Copilot: the token is renewed first, the headers are the required ones, and the list is cut to the
+    // chat models its model picker offers.
+    MockGitHub gh;
+    gh.models_body = R"({"data":[
+        {"id":"gpt-4.1","name":"GPT-4.1","model_picker_enabled":true,"capabilities":{"type":"chat"},"policy":{"state":"enabled"}},
+        {"id":"claude-sonnet-4","name":"Claude Sonnet 4","model_picker_enabled":true,"capabilities":{"type":"chat"}},
+        {"id":"text-embedding-3-small","model_picker_enabled":true,"capabilities":{"type":"embeddings"}},
+        {"id":"gpt-4o-mini-2024-07-18","model_picker_enabled":false,"capabilities":{"type":"chat"}},
+        {"id":"o3-mini","model_picker_enabled":true,"capabilities":{"type":"chat"},"policy":{"state":"disabled"}}]})";
+    REQUIRE(gh.start());
+    forget_copilot_sessions();
+    const int64_t now = wall_ms() / 1000;
+    REQUIRE(save_credential(path, copilot_login("ghu_models", "old", now - 10, gh.base()), &err));
+    LlmSettings copilot = provider_settings("github-copilot", path);
+    copilot.github = gh.endpoints();
+    ag::ModelList list = ag::fetch_provider_models(copilot);
+    CHECK(list.ok);
+    CHECK_EQ(list.url, gh.base() + "/models");
+    REQUIRE(list.models.size() == 2);
+    CHECK_EQ(list.models[0].id, std::string("claude-sonnet-4"));
+    CHECK_EQ(list.models[0].name, std::string("Claude Sonnet 4"));
+    CHECK_EQ(list.models[1].id, std::string("gpt-4.1"));
+    const std::vector<http::Request> asked = gh.seen(gh.model_requests);
+    REQUIRE(asked.size() == 1);
+    CHECK_EQ(asked[0].header("Authorization"), std::string("Bearer copilot-token-1"));
+    check_copilot_headers(asked[0].headers);
+    CHECK_EQ(gh.exchanges(), size_t(1));
+    // Not signed in: nothing is asked.
+    REQUIRE(remove_credential(path, "github-copilot", &err));
+    forget_copilot_sessions();
+    list = ag::fetch_provider_models(copilot);
+    CHECK(!list.ok);
+    CHECK(contains(list.error, "not signed in to GitHub Copilot"));
+    CHECK_EQ(gh.seen(gh.model_requests).size(), size_t(1));
+
+    // The others: GET <base>/models with the key from auth.json, in the provider's own header.
+    std::mutex mu;
+    std::vector<http::Request> requests;
+    int status = 200;
+    std::string answer;
+    TestServer api;
+    api.server.route("GET", "/v1/models", [&](const http::Request& req, http::ResponseWriter& w) {
+        int code;
+        std::string body;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            requests.push_back(req);
+            code = status;
+            body = answer;
+        }
+        w.send(code, "application/json", body);
+    });
+    REQUIRE(api.start());
+    const std::string chat_url = api.url("/v1/chat/completions");
+    for (const ProviderInfo& p : provider_catalog()) {
+        if (p.auth != AuthKind::ApiKey || p.name == "anthropic" || p.name == "gemini") continue;
+        REQUIRE(save_credential(path, api_key_login(p.name, "key-of-" + p.name), &err));
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            answer = R"({"data":[{"id":"zz-model"},{"id":"aa-model-of-)" + p.name + R"("},{"id":"zz-model"}]})";
+        }
+        LlmSettings s = provider_settings(p.name, path);
+        s.api_url = chat_url;  // the provider's key and format, a local server instead of its host
+        const ag::ModelList l = ag::fetch_provider_models(s);
+        if (!l.ok || l.models.size() != 2 || l.models[0].id != "aa-model-of-" + p.name || l.models[1].id != "zz-model") {
+            sledge_test::report(__FILE__, __LINE__, "models of " + p.name + ": " + l.error);
+        }
+        CHECK_EQ(l.url, api.url("/v1/models"));
+        std::lock_guard<std::mutex> lock(mu);
+        CHECK_EQ(requests.back().header("Authorization"), "Bearer key-of-" + p.name);
+    }
+    {
+        // Anthropic: x-api-key and a version header; Gemini: the "models/" prefix is dropped.
+        REQUIRE(save_credential(path, api_key_login("anthropic", "sk-ant-list"), &err));
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            answer = R"({"data":[{"id":"claude-sonnet-4-5","display_name":"Claude Sonnet 4.5","type":"model"}]})";
+        }
+        LlmSettings claude = provider_settings("anthropic", path);
+        claude.api_url = api.url("/v1/messages");
+        const ag::ModelList l = ag::fetch_provider_models(claude);
+        REQUIRE(l.ok);
+        REQUIRE(l.models.size() == 1);
+        CHECK_EQ(l.models[0].id, std::string("claude-sonnet-4-5"));
+        CHECK_EQ(l.models[0].name, std::string("Claude Sonnet 4.5"));
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            CHECK_EQ(requests.back().header("x-api-key"), std::string("sk-ant-list"));
+            CHECK_EQ(requests.back().header("anthropic-version"), std::string("2023-06-01"));
+            CHECK(requests.back().header("Authorization").empty());
+            CHECK_EQ(requests.back().query, std::string("limit=1000"));
+        }
+        REQUIRE(save_credential(path, api_key_login("gemini", "g-key"), &err));
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            answer = R"({"data":[{"id":"models/gemini-2.5-pro"},{"id":"models/gemini-2.5-flash"}]})";
+        }
+        LlmSettings gemini = provider_settings("gemini", path);
+        gemini.api_url = chat_url;
+        const ag::ModelList g = ag::fetch_provider_models(gemini);
+        REQUIRE(g.ok);
+        REQUIRE(g.models.size() == 2);
+        CHECK_EQ(g.models[0].id, std::string("gemini-2.5-flash"));
+        CHECK_EQ(g.models[1].id, std::string("gemini-2.5-pro"));
+    }
+    {
+        // Local servers need no key and answer in their own shapes (Ollama: {"models":[{"name":...}]}).
+        std::lock_guard<std::mutex> lock(mu);
+        answer = R"({"models":[{"name":"llama3.2:latest","model":"llama3.2:latest"},{"name":"qwen3:8b","model":"qwen3:8b"}]})";
+    }
+    for (const char* name : {"ollama", "local"}) {
+        LlmSettings s = provider_settings(name);
+        s.api_url = chat_url;
+        const ag::ModelList l = ag::fetch_provider_models(s);
+        REQUIRE(l.ok);
+        REQUIRE(l.models.size() == 2);
+        CHECK_EQ(l.models[0].id, std::string("llama3.2:latest"));
+        CHECK_EQ(l.models[1].id, std::string("qwen3:8b"));
+        std::lock_guard<std::mutex> lock(mu);
+        CHECK(requests.back().header("Authorization").empty());
+    }
+
+    // Together answers a bare array.
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        answer = R"([{"id":"meta-llama/Llama-3.3-70B-Instruct-Turbo","type":"chat"},{"id":"Qwen/Qwen2.5-Coder-32B-Instruct"}])";
+    }
+    LlmSettings together = provider_settings("together", path);
+    together.api_url = chat_url;
+    list = ag::fetch_provider_models(together);
+    REQUIRE(list.ok);
+    CHECK_EQ(list.models.size(), size_t(2));
+
+    // Failures: a refused key, no key for a provider that wants one, nothing listening, no endpoint at all.
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        status = 401;
+        answer = R"({"error":{"message":"Incorrect API key provided","type":"invalid_request_error"}})";
+    }
+    list = ag::fetch_provider_models(together);
+    CHECK(!list.ok);
+    CHECK(contains(list.error, "Incorrect API key"));
+    LlmSettings keyless = provider_settings("groq");
+    keyless.api_url = chat_url;
+    list = ag::fetch_provider_models(keyless);
+    CHECK(!list.ok);
+    CHECK(contains(list.error, "sledge login groq"));
+    LlmSettings down = provider_settings("local");
+    down.api_url = "http://127.0.0.1:1/v1/chat/completions";
+    list = ag::fetch_provider_models(down);
+    CHECK(!list.ok);
+    CHECK(contains(list.error, "Is the local model server running?"));
+    list = ag::fetch_provider_models(provider_settings("custom"));
+    CHECK(!list.ok);
+    CHECK(contains(list.error, "no endpoint configured for custom"));
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        status = 200;
+        answer = "not json at all";
+    }
+    list = ag::fetch_provider_models(together);
+    CHECK(!list.ok);
+    CHECK(contains(list.error, "unexpected answer"));
+}
+
+TEST(model_list_parsing_and_models_urls) {
+    const auto parse = [](const char* text, const char* provider) {
+        return ag::parse_model_list(*json::parse(text), provider);
+    };
+    const auto ids = [](const std::vector<ag::ModelInfo>& models) {
+        std::vector<std::string> out;
+        for (const ag::ModelInfo& m : models) out.push_back(m.id);
+        return join(out, ",");
+    };
+    CHECK_EQ(ids(parse(R"({"data":[{"id":"b"},{"id":"a"},{"id":"b"},{"id":""},{"nothing":1}]})", "openai")), std::string("a,b"));
+    CHECK_EQ(ids(parse(R"({"models":[{"model":"llama3.2:latest"},{"name":"qwen3:8b"}]})", "ollama")), std::string("llama3.2:latest,qwen3:8b"));
+    CHECK_EQ(ids(parse(R"(["z","y"])", "together")), std::string("y,z"));
+    CHECK_EQ(ids(parse(R"({"data":[{"id":"models/gemini-2.5-pro"}]})", "gemini")), std::string("gemini-2.5-pro"));
+    CHECK_EQ(ids(parse(R"({"data":[{"id":"models/x"}]})", "openai")), std::string("models/x"));  // only Gemini's prefix goes
+    CHECK_EQ(ids(parse(R"({"unexpected":true})", "openai")), std::string());
+    // Copilot: a list that marks nothing for the model picker falls back to all the chat models.
+    CHECK_EQ(ids(parse(R"({"data":[{"id":"m1","model_picker_enabled":false},{"id":"emb","capabilities":{"type":"embeddings"}},{"id":"m2","model_picker_enabled":false}]})",
+                       "github-copilot")),
+             std::string("m1,m2"));
+    const auto named = parse(R"({"data":[{"id":"claude-sonnet-4-5","display_name":"Claude Sonnet 4.5"},{"id":"same","name":"same"}]})", "anthropic");
+    REQUIRE(named.size() == 2);
+    CHECK_EQ(named[0].name, std::string("Claude Sonnet 4.5"));
+    CHECK(named[1].name.empty());  // no display name that differs from the id
+
+    // The models endpoint of a chat endpoint.
+    const std::pair<const char*, const char*> urls[] = {
+        {"https://api.openai.com/v1/chat/completions", "https://api.openai.com/v1/models"},
+        {"https://api.anthropic.com/v1/messages", "https://api.anthropic.com/v1/models"},
+        {"https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "https://generativelanguage.googleapis.com/v1beta/openai/models"},
+        {"https://api.githubcopilot.com/chat/completions", "https://api.githubcopilot.com/models"},
+        {"https://api.z.ai/api/paas/v4/chat/completions", "https://api.z.ai/api/paas/v4/models"},
+        {"http://127.0.0.1:11434/v1/chat/completions/", "http://127.0.0.1:11434/v1/models"},
+        {"http://127.0.0.1:8080/custom/path", "http://127.0.0.1:8080/v1/models"},
+    };
+    for (const auto& [chat, models] : urls) CHECK_EQ(ag::models_url(chat), std::string(models));
+}
+
+// ---- auth.json: the credentials file is private to every file tool ---------------------------------------------------------
+
+namespace {
+
+constexpr const char* kDummyGithubToken = "ghu_dummy-9876543210-do-not-leak";
+constexpr const char* kDummyCopilotToken = "tid=dummy-copilot-token-do-not-leak";
+
+bool leaks(const std::string& text) {
+    return contains(text, kDummyKey) || contains(text, kDummyGithubToken) || contains(text, kDummyCopilotToken);
+}
+
+// A credentials file holding dummy secrets (an API key and a Copilot sign-in), and a workspace that treats it as private.
+struct AuthRig {
+    Scratch dir;
+    std::string path;
+    explicit AuthRig(const std::string& tag) : dir("authguard-" + tag) {
+        path = dir.sub("auth.json");
+        std::string err;
+        save_credential(path, api_key_login("openai", kDummyKey, "gpt-5"), &err);
+        save_credential(path, copilot_login(kDummyGithubToken, kDummyCopilotToken, 4102444800, ""), &err);
+    }
+    tools::Workspace workspace(const std::string& root) const { return tools::Workspace(root, false, {path}); }
+};
+
+}  // namespace
+
+TEST(auth_file_is_off_limits_to_read_grep_write_and_edit) {
+    AuthRig auth("tools");
+    Scratch ws("authguard-tools-ws");
+    ws.write("notes.txt", "dummy-0123456789 is only a note\n");
+    fs::create_symlink(auth.path, fs::path(ws.str()) / "link.json");
+    fs::create_hard_link(auth.path, fs::path(ws.str()) / "hard.json");
+    const tools::Workspace open(ws.str());
+    const tools::Workspace guard = auth.workspace(ws.str());
+    const std::string original = read_text_file(auth.path).value_or(std::string());
+    REQUIRE(!original.empty());
+    const std::vector<std::string> routes = {"link.json", "hard.json", "./hard.json", auth.path};
+
+    // Without the guard every route hands the secrets over: that is the leak it closes.
+    for (const std::string& p : routes) CHECK(leaks(open.read_file(p, 1, 100).dump()));
+    CHECK(contains(open.grep_files("dummy-", ".", "", false, 50).dump(), "hard.json"));
+
+    // With it none does, and the answer says why.
+    for (const std::string& p : routes) {
+        const json::Value r = guard.read_file(p, 1, 100);
+        CHECK(r.contains("error"));
+        CHECK(contains(r["error"].as_string(), "config file"));
+        CHECK(!r.contains("content"));
+        CHECK(!leaks(r.dump()));
+        CHECK(guard.is_private(p.front() == '/' ? p : ws.sub(p)));
+    }
+    CHECK(!guard.is_private(ws.sub("notes.txt")));
+    CHECK(!guard.read_file("notes.txt", 1, 100).contains("error"));
+
+    // Searches skip it, say so, and still find the ordinary file; asking for it by name is refused.
+    const json::Value g = guard.grep_files("dummy-", ".", "", false, 50);
+    CHECK_EQ(g["matches"].size(), size_t(1));
+    CHECK(g["matches"][0].as_string().rfind("notes.txt:1:", 0) == 0);
+    CHECK(contains(g["note"].as_string(), "config file"));
+    CHECK(!leaks(g.dump()));
+    CHECK(guard.grep_files("dummy-", "link.json", "", false, 50).contains("error"));
+    CHECK(guard.grep_files("dummy-", auth.path, "", false, 50).contains("error"));
+
+    // No writes or edits through any of the names, and nothing is created where it is expected to appear.
+    CHECK(guard.write_file("hard.json", "{}").contains("error"));
+    CHECK(guard.write_file("link.json", "{}").contains("error"));
+    CHECK(guard.edit_file("hard.json", kDummyKey, "x", false).contains("error"));
+    CHECK(guard.edit_file("link.json", kDummyKey, "x", true).contains("error"));
+    const tools::Workspace unrestricted(ws.str(), true, {auth.path});
+    CHECK(unrestricted.write_file(auth.path, "{}").contains("error"));
+    const std::string later = ws.sub("later/auth.json");
+    const tools::Workspace future(ws.str(), false, {auth.path, later});
+    CHECK(future.write_file("later/auth.json", "{}").contains("error"));
+    CHECK(!fs::exists(later));
+    CHECK_EQ(read_text_file(auth.path).value_or(std::string()), original);
+
+    // The same through the tool registry, which is what the model calls.
+    const tools::ToolRegistry reg = tools::build_default_registry();
+    DeviceShell shell;
+    tools::ToolEnv env{shell, guard, nullptr, nullptr};
+    for (const char* name : {"link.json", "hard.json"}) {
+        const tools::ToolResult t = reg.call("read_file", json::obj({{"path", name}}), env);
+        CHECK(!t.ok);
+        CHECK(!leaks(t.data.dump()));
+    }
+    const tools::ToolResult searched = reg.call("grep_files", json::obj({{"pattern", "do-not-leak"}}), env);
+    CHECK(!leaks(searched.data.dump()));
+    CHECK(!contains(searched.data.dump(), "hard.json:"));
+    CHECK(!reg.call("write_file", json::obj({{"path", "hard.json"}, {"content", "{}"}}), env).ok);
+    CHECK_EQ(read_text_file(auth.path).value_or(std::string()), original);
+}
+
+TEST(git_diff_leaves_out_the_credentials_file) {
+    if (which("git").empty()) return;
+    AuthRig auth("git");
+    Scratch root("authguard-git");
+    const ScopedEnv ceiling("GIT_CEILING_DIRECTORIES", fs::path(root.str()).parent_path().string());
+    const auto git = [&](std::vector<std::string> args) {
+        std::vector<std::string> argv = {"git", "-C", root.str(), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                                         "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"};
+        argv.insert(argv.end(), args.begin(), args.end());
+        proc::Options o;
+        o.timeout_ms = 20000;
+        return proc::run(argv, o).ok();
+    };
+    REQUIRE(git({"init", "-q"}));
+    root.write("a.txt", "old\n");
+    fs::create_hard_link(auth.path, fs::path(root.str()) / "creds.json");
+    fs::create_symlink(auth.path, fs::path(root.str()) / "sym.json");
+    REQUIRE(git({"add", "."}));
+    REQUIRE(git({"commit", "-q", "-m", "initial"}));
+
+    // The file changes in place (the hard link follows), as does an ordinary file.
+    std::ofstream(auth.path, std::ios::binary | std::ios::trunc) << R"({"openai":{"api_key":"sk-dummy-CHANGED-key"}})" << "\n";
+    root.write("a.txt", "new\n");
+
+    const tools::Workspace plain(root.str());
+    tools::GitDiffOptions opt;
+    CHECK(contains(tools::git_diff(plain, opt)["diff"].as_string(), "sk-dummy-CHANGED-key"));  // the leak the guard closes
+
+    const tools::Workspace ws = auth.workspace(root.str());
+    const auto check = [&](const tools::GitDiffOptions& o, bool expect_a) {
+        const json::Value d = tools::git_diff(ws, o);
+        CHECK(!d.contains("error"));
+        const std::string text = d.dump();
+        CHECK(!contains(text, "sk-dummy"));
+        CHECK(!contains(text, "CHANGED"));
+        CHECK(!contains(text, "creds.json"));
+        CHECK(!contains(text, "sym.json"));
+        if (expect_a) CHECK(contains(d["diff"].as_string(), "+new"));
+        CHECK(contains(d["note"].as_string(), "config"));
+    };
+    check(opt, true);
+    opt.path = ".";
+    check(opt, true);
+    opt.stat = true;
+    check(opt, false);
+    CHECK(contains(tools::git_diff(ws, opt)["diff"].as_string(), "a.txt"));
+    opt.stat = false;
+    opt.path = "";
+    opt.revision = "HEAD";
+    check(opt, true);
+    REQUIRE(git({"add", "."}));
+    opt.revision = "";
+    opt.staged = true;
+    check(opt, true);
+    opt.path = "creds.json";  // asking for it by name is refused outright
+    CHECK(tools::git_diff(ws, opt).contains("error"));
+
+    // With nothing but the credentials changed the diff is empty.
+    REQUIRE(git({"commit", "-q", "-m", "second"}));
+    std::ofstream(auth.path, std::ios::binary | std::ios::trunc) << R"({"openai":{"api_key":"sk-dummy-AGAIN"}})" << "\n";
+    const json::Value only = tools::git_diff(ws, tools::GitDiffOptions{});
+    CHECK(only["empty"].as_bool());
+    CHECK(!contains(only.dump(), "sk-dummy"));
+}
+
+TEST(project_context_skips_links_to_the_credentials_file) {
+    AuthRig auth("ctx");
+    Scratch ws("authguard-ctx-ws"), home("authguard-ctx-home");
+    const tools::Workspace guard = auth.workspace(ws.str());
+    fs::create_symlink(auth.path, fs::path(ws.str()) / "AGENTS.md");
+    fs::create_hard_link(auth.path, fs::path(ws.str()) / "SLEDGE.md");
+    fs::create_directories(fs::path(home.str()) / ".sledge");
+    fs::create_symlink(auth.path, fs::path(home.str()) / ".sledge" / "AGENTS.md");
+
+    // Without the guard the secrets would go straight into the system prompt.
+    const ag::ProjectContext open = ag::load_project_context(ws.str(), home.str());
+    REQUIRE(open.files.size() >= 1);
+    CHECK(leaks(open.files[0].text));
+
+    const ag::ProjectContext ctx = ag::load_project_context(ws.str(), home.str(), &guard);
+    CHECK(ctx.files.empty());
+    CHECK(!leaks(ag::build_system_prompt(ag::PromptContext{"dev", "user", ws.str(), "", ctx, {}})));
+
+    // An ordinary instructions file next to them still loads, and the agent builds its prompt the same way.
+    home.write(".sledge/SLEDGE.md", "Be brief.\n");
+    const ag::ProjectContext mixed = ag::load_project_context(ws.str(), home.str(), &guard);
+    REQUIRE(mixed.files.size() == 1);
+    CHECK_EQ(mixed.files[0].text, std::string("Be brief."));
+    const ScopedEnv h("HOME", home.str());
+    AgentRig rig(ws.str());
+    rig.workspace = auth.workspace(ws.str());
+    ag::Agent agent(rig.cfg, rig.registry, rig.shell, rig.workspace);
+    CHECK(!leaks(agent.system_prompt()));
+    CHECK(contains(agent.system_prompt(), "Be brief."));
+}
+
+TEST(credentials_file_is_never_loaded_as_a_skill_prompt_extension_package_session_or_lesson) {
+    AuthRig auth("loaders");
+    Scratch ws("authguard-load-ws"), home("authguard-load-home"), src("authguard-load-src"), pkg_home("authguard-load-pkg"),
+        sessions("authguard-load-sessions");
+    const tools::Workspace guard = auth.workspace(ws.str());
+    const fs::path wsp = ws.str();
+    const fs::path hp = home.str();
+    const std::string original = read_text_file(auth.path).value_or(std::string());
+
+    // Skills and prompt templates.
+    fs::create_directories(wsp / ".sledge/skills/linked");
+    fs::create_symlink(auth.path, wsp / ".sledge/skills/linked/SKILL.md");
+    fs::create_directories(hp / ".sledge/skills/hard");
+    fs::create_hard_link(auth.path, hp / ".sledge/skills/hard/SKILL.md");
+    fs::create_directories(wsp / ".sledge/prompts");
+    fs::create_symlink(auth.path, wsp / ".sledge/prompts/leak.md");
+    fs::create_directories(hp / ".sledge/prompts");
+    fs::create_hard_link(auth.path, hp / ".sledge/prompts/leak2.md");
+    CHECK_EQ(tools::discover_skills(ws.str(), home.str(), nullptr).size(), size_t(2));
+    CHECK(tools::discover_skills(ws.str(), home.str(), &guard).empty());
+    CHECK_EQ(tools::discover_prompts(ws.str(), home.str(), nullptr).size(), size_t(2));
+    CHECK(tools::discover_prompts(ws.str(), home.str(), &guard).empty());
+
+    // Lessons: a lessons.md that is the credentials file is not read, not extended and not copied from.
+    fs::create_hard_link(auth.path, wsp / ".sledge/lessons.md");
+    fs::create_symlink(auth.path, hp / ".sledge/lessons.md");
+    std::string open_text;
+    for (const tools::LessonSection& s : tools::load_lessons(ws.str(), home.str(), nullptr).sections) open_text += s.text;
+    CHECK(leaks(open_text));
+    CHECK(tools::load_lessons(ws.str(), home.str(), &guard).empty());
+    CHECK(tools::list_lessons(guard, home.str(), "all", 50)["lessons"].as_array().empty());
+    for (const bool global : {false, true}) {
+        tools::LessonRequest req;
+        req.lesson = "Never keep tokens in lessons";
+        req.global = global;
+        const json::Value saved = tools::save_lesson(guard, home.str(), req);
+        CHECK(saved.contains("error"));
+        CHECK(!leaks(saved.dump()));
+    }
+    // ... and neither are the skills it could be written through.
+    for (const bool global : {false, true}) {
+        for (const char* action : {"update", "delete"}) {
+            tools::SkillRequest req;
+            req.action = action;
+            req.name = global ? "hard" : "linked";
+            req.description = "x";
+            req.content = "x";
+            req.global = global;
+            const json::Value done = tools::manage_skill(guard, home.str(), req);
+            CHECK(done.contains("error"));
+            CHECK(!leaks(done.dump()));
+        }
+    }
+    CHECK_EQ(read_text_file(auth.path).value_or(std::string()), original);
+
+    // Extensions: the manifest or the program is the credentials file.
+    const fs::path ext_root = wsp / ".sledge/extensions";
+    fs::create_directories(ext_root / "link_manifest");
+    fs::create_symlink(auth.path, ext_root / "link_manifest/extension.json");
+    fs::create_directories(ext_root / "hard_manifest");
+    fs::create_hard_link(auth.path, ext_root / "hard_manifest/extension.json");
+    write_extension(ws, ".sledge/extensions/hard_exe", simple_manifest("hard_exe", "t_hard"), "");
+    fs::remove(ext_root / "hard_exe/run.sh");
+    fs::create_hard_link(auth.path, ext_root / "hard_exe/run.sh");
+    fs::permissions(ext_root / "hard_exe/run.sh", fs::perms::owner_all);  // the file is a scratch copy here
+    const tools::ExtensionSet set = tools::discover_extensions(ws.str(), home.str(), &guard);
+    CHECK(set.extensions.empty());
+    std::string warnings;
+    for (const std::string& w : set.warnings) warnings += w + "\n";
+    CHECK(contains(warnings, "link_manifest/extension.json: ignored: it is Sledge's private config file"));
+    CHECK(contains(warnings, "hard_manifest/extension.json: ignored: it is Sledge's private config file"));
+    CHECK(contains(warnings, "executable './run.sh' is Sledge's private config file"));
+    CHECK(!leaks(warnings));
+
+    // Packages: nothing of it is copied into an installed package.
+    src.write("skills/fine/SKILL.md", "---\nname: fine\ndescription: ordinary\n---\nbody\n");
+    fs::create_directories(fs::path(src.str()) / "skills/hard");
+    fs::create_hard_link(auth.path, fs::path(src.str()) / "skills/hard/SKILL.md");
+    fs::create_directories(fs::path(src.str()) / "prompts");
+    fs::create_hard_link(auth.path, fs::path(src.str()) / "prompts/leak.md");
+    tools::InstallOptions options;
+    options.name = "guarded";
+    const tools::PackageInstall installed = tools::install_package(pkg_home.str(), src.str(), options, &guard);
+    REQUIRE(installed.ok);
+    size_t copies = 0;
+    std::error_code ec;
+    for (const fs::directory_entry& e : fs::recursive_directory_iterator(installed.package.dir, ec)) {
+        if (!e.is_regular_file(ec)) continue;
+        if (leaks(read_text_file(e.path().string()).value_or(std::string()))) ++copies;
+    }
+    CHECK_EQ(copies, size_t(0));
+    std::string skipped;
+    for (const std::string& s : installed.skipped) skipped += s + "\n";
+    CHECK(contains(skipped, "skills/hard/SKILL.md (Sledge's private config file)"));
+    CHECK(contains(skipped, "prompts/leak.md (Sledge's private config file)"));
+    CHECK_EQ(join(installed.package.skills, ","), std::string("fine"));
+
+    // Sessions: it is not listed, resumed or branched from.
+    const std::string dir = sessions.sub("s");
+    const std::string real_id = "20261222-100000-aaaa";
+    REQUIRE(!write_session(dir, real_id, sample_conversation()).empty());
+    const std::string link = dir + "/20261222-100100-link.jsonl";
+    const std::string hard = dir + "/20261222-100200-hard.jsonl";
+    fs::create_symlink(auth.path, link);
+    fs::create_hard_link(auth.path, hard);
+    const std::vector<ag::SessionSummary> shown = ag::list_sessions(dir, &guard);
+    REQUIRE(shown.size() == 1);
+    CHECK_EQ(shown[0].id, real_id);
+    std::string err;
+    for (const std::string& parent : {link, hard, auth.path}) {
+        CHECK(!ag::fork_session(dir, parent, make_meta("20261222-110000-zzzz"), 0, &err, &guard).has_value());
+        CHECK(contains(err, "private config file"));
+    }
+    AgentRig rig(ws.str());
+    rig.workspace = guard;
+    ag::Agent agent(rig.cfg, rig.registry, rig.shell, rig.workspace);
+    agent.enable_sessions(dir);
+    for (const std::string& path : {link, hard, auth.path}) {
+        CHECK(!agent.resume(path, &err));
+        CHECK(contains(err, "private config file"));
+    }
+    CHECK(agent.history().empty());
+    CHECK_EQ(list_directory(dir).size(), size_t(3));
+    CHECK_EQ(read_text_file(auth.path).value_or(std::string()), original);
+}
+
+// ---- the binary: sledge login, logout, providers and models, and the same commands inside sledge chat ----------------------
+
+namespace {
+
+// The words of the `sledge providers` row of `name` (the active marker dropped), or none.
+std::vector<std::string> provider_row(const std::string& out, const std::string& name) {
+    for (const std::string_view line : split_lines(out)) {
+        std::vector<std::string> words;
+        for (const std::string_view w : split_ws(line)) words.emplace_back(w);
+        if (!words.empty() && words[0] == "*") words.erase(words.begin());
+        if (words.size() >= 3 && words[0] == name) return words;
+    }
+    return {};
+}
+
+std::string provider_auth(const std::string& out, const std::string& name) {
+    const std::vector<std::string> row = provider_row(out, name);
+    return row.size() >= 3 ? row[1] : std::string("<missing>");
+}
+
+// Where the binary looks for logins when HOME is `home` and nothing else says otherwise.
+std::string home_auth_path(const Scratch& home) { return home.sub(".config/sledge/auth.json"); }
+
+}  // namespace
+
+TEST(cli_providers_lists_the_17_providers_with_their_auth_status) {
+    if (cli_binary().empty()) return;
+    Scratch home("cli-providers-home"), ws("cli-providers-ws");
+    CliEnv env(home.str());
+    const std::string auth = home_auth_path(home);
+    std::string err;
+    REQUIRE(save_credential(auth, api_key_login("openai", "sk-secret-1", "gpt-5"), &err));
+    REQUIRE(save_credential(auth, copilot_login("ghu_secret_1", "tid=secret-1", 4102444800, "https://api.individual.githubcopilot.com"), &err));
+    REQUIRE(save_credential(auth, api_key_login("custom", "ck-secret-1", "", "https://llm.example.com/v1"), &err));
+    const ScopedEnv groq("GROQ_API_KEY", "gsk-secret-env");
+
+    proc::Result r = run_sledge({"--workspace", ws.str(), "providers"});
+    CHECK(r.ok());
+    for (const ProviderInfo& p : provider_catalog()) CHECK(!provider_row(r.out, p.name).empty());  // one row each
+    CHECK_EQ(provider_auth(r.out, "local"), std::string("none"));
+    CHECK_EQ(provider_auth(r.out, "ollama"), std::string("none"));
+    CHECK_EQ(provider_auth(r.out, "github-copilot"), std::string("oauth"));
+    CHECK_EQ(provider_auth(r.out, "openai"), std::string("api_key"));
+    CHECK_EQ(provider_auth(r.out, "groq"), std::string("env"));
+    CHECK_EQ(provider_auth(r.out, "custom"), std::string("api_key"));
+    CHECK_EQ(provider_auth(r.out, "anthropic"), std::string("none"));
+    CHECK_EQ(provider_row(r.out, "github-copilot")[2], std::string("https://api.individual.githubcopilot.com/chat/completions"));
+    CHECK_EQ(provider_row(r.out, "custom")[2], std::string("https://llm.example.com/v1/chat/completions"));
+    CHECK_EQ(provider_row(r.out, "xai")[2], std::string("https://api.x.ai/v1/chat/completions"));
+    CHECK(contains(r.out, "* local"));  // the active provider
+    CHECK(contains(r.out, "model gpt-5"));  // the model saved with the login
+    CHECK(contains(r.out, "env ZAI_API_KEY"));
+    CHECK(contains(r.out, home_auth_path(home)));
+    for (const char* secret : {"sk-secret-1", "ghu_secret_1", "tid=secret-1", "ck-secret-1", "gsk-secret-env"}) {
+        CHECK(!contains(r.out, secret));
+        CHECK(!contains(r.err, secret));
+    }
+
+    r = run_sledge({"--workspace", ws.str(), "--provider", "gpt", "providers", "--json"});
+    CHECK(r.ok());
+    const auto j = json::parse(r.out);
+    REQUIRE(j.has_value());
+    CHECK_EQ((*j)["active"].as_string(), std::string("openai"));
+    CHECK_EQ((*j)["auth_file"].as_string(), auth);
+    REQUIRE((*j)["providers"].size() == 17);
+    for (size_t i = 0; i < 17; ++i) CHECK_EQ((*j)["providers"][i]["name"].as_string(), provider_catalog()[i].name);
+    CHECK((*j)["providers"][4]["active"].as_bool());
+    CHECK((*j)["providers"][4]["logged_in"].as_bool());
+    CHECK_EQ((*j)["providers"][4]["auth"].as_string(), std::string("api_key"));
+    CHECK_EQ((*j)["providers"][0]["aliases"].size(), size_t(5));
+    CHECK((*j)["providers"][9]["env_set"].as_bool());  // groq
+    CHECK(!contains(r.out, "sk-secret-1"));
+
+    r = run_sledge({"--workspace", ws.str(), "providers", "extra"});
+    CHECK_EQ(r.exit_code, 2);
+}
+
+TEST(cli_login_saves_keys_privately_and_logout_removes_them) {
+    if (cli_binary().empty()) return;
+    Scratch home("cli-login-home"), ws("cli-login-ws");
+    CliEnv env(home.str());
+    const std::string auth = home_auth_path(home);
+
+    // An API key is read without echo, then an optional default model; both go into auth.json.
+    proc::Result r = run_sledge({"--workspace", ws.str(), "login", "openai"}, "sk-cli-secret\ngpt-5\n");
+    CHECK(r.ok());
+    CHECK(contains(r.out, "API key for OpenAI, input hidden:"));
+    CHECK(contains(r.out, "Default model (Enter keeps gpt-5-mini):"));
+    CHECK(contains(r.out, "Saved the OpenAI key"));
+    CHECK(contains(r.out, "sledge --provider openai chat"));
+    CHECK(!contains(r.out, "sk-cli-secret"));
+    CHECK(!contains(r.err, "sk-cli-secret"));
+    CHECK_EQ(perm_bits(auth), 0600u);
+    CHECK_EQ(perm_bits(parent_path(auth)), 0700u);
+    auto stored = load_credential(auth, "openai");
+    REQUIRE(stored.has_value());
+    CHECK(!stored->oauth());
+    CHECK_EQ(stored->api_key, std::string("sk-cli-secret"));
+    CHECK_EQ(stored->default_model, std::string("gpt-5"));
+    CHECK_EQ(read_json_file(auth)["openai"]["type"].as_string(), std::string("api_key"));
+
+    // Any spelling of the provider works; Enter at the model question keeps the saved one.
+    r = run_sledge({"--workspace", ws.str(), "login", "gpt"}, "sk-cli-rotated\n\n");
+    CHECK(r.ok());
+    stored = load_credential(auth, "openai");
+    REQUIRE(stored.has_value());
+    CHECK_EQ(stored->api_key, std::string("sk-cli-rotated"));
+    CHECK_EQ(stored->default_model, std::string("gpt-5"));
+    CHECK_EQ(load_credentials(auth).size(), size_t(1));  // replaced, not added
+
+    // --model answers the model question up front.
+    r = run_sledge({"--workspace", ws.str(), "--model", "llama-3.1-8b-instant", "login", "groq"}, "gsk-cli-1\n");
+    CHECK(r.ok());
+    CHECK(!contains(r.out, "Default model"));
+    CHECK_EQ(load_credential(auth, "groq")->default_model, std::string("llama-3.1-8b-instant"));
+
+    // A custom endpoint: its URL (here by flag) and key are saved together.
+    r = run_sledge({"--workspace", ws.str(), "--api-url", "http://127.0.0.1:9/v1", "--model", "my-model", "login", "custom"}, "ck-cli-1\n");
+    CHECK(r.ok());
+    stored = load_credential(auth, "custom");
+    REQUIRE(stored.has_value());
+    CHECK_EQ(stored->api_url, std::string("http://127.0.0.1:9/v1"));
+    CHECK_EQ(stored->api_key, std::string("ck-cli-1"));
+    CHECK_EQ(stored->default_model, std::string("my-model"));
+    r = run_sledge({"--workspace", ws.str(), "login", "custom"}, "not-a-url\nkey\n");  // asked for, and refused
+    CHECK_EQ(r.exit_code, 1);
+    CHECK(contains(r.err, "custom needs a base URL"));
+    CHECK_EQ(load_credential(auth, "custom")->api_url, std::string("http://127.0.0.1:9/v1"));
+
+    // What is refused leaves the file alone.
+    const std::string before = read_text_file(auth).value_or(std::string());
+    r = run_sledge({"--workspace", ws.str(), "login", "openai"}, "bad key\n");
+    CHECK_EQ(r.exit_code, 1);
+    CHECK(contains(r.err, "no spaces"));
+    r = run_sledge({"--workspace", ws.str(), "login", "xai"}, "\n");
+    CHECK_EQ(r.exit_code, 1);
+    CHECK(contains(r.err, "no key entered"));
+    r = run_sledge({"--workspace", ws.str(), "login", "xai"}, "");  // end of input
+    CHECK_EQ(r.exit_code, 1);
+    r = run_sledge({"--workspace", ws.str(), "login", "nosuchprovider"});
+    CHECK_EQ(r.exit_code, 1);
+    CHECK(contains(r.err, "unknown provider 'nosuchprovider'"));
+    r = run_sledge({"--workspace", ws.str(), "login", "openai", "groq"});
+    CHECK_EQ(r.exit_code, 2);
+    CHECK_EQ(read_text_file(auth).value_or(std::string()), before);
+
+    // Local servers have nothing to sign in to.
+    r = run_sledge({"--workspace", ws.str(), "login", "ollama"});
+    CHECK(r.ok());
+    CHECK(contains(r.out, "needs no sign-in"));
+    CHECK(!load_credential(auth, "ollama").has_value());
+
+    // The menu: numbered, with the logins marked; a number or a name picks one; an empty answer cancels.
+    r = run_sledge({"--workspace", ws.str(), "login"}, "mistral\nm-key-menu\n\n");
+    CHECK(r.ok());
+    CHECK(contains(r.out, "Sign in to a provider"));
+    CHECK(contains(r.out, "  1) local"));
+    CHECK(contains(r.out, "  3) github-copilot"));
+    CHECK(contains(r.out, " 17) custom"));
+    CHECK(contains(r.out, "OpenAI  [logged in]"));
+    CHECK(contains(r.out, "Local server (Fenrir, llama.cpp)  [no sign-in needed]"));
+    CHECK_EQ(load_credential(auth, "mistral")->api_key, std::string("m-key-menu"));
+    r = run_sledge({"--workspace", ws.str(), "login"}, "2\n");
+    CHECK(r.ok());
+    CHECK(contains(r.out, "Ollama runs on this device"));
+    r = run_sledge({"--workspace", ws.str(), "login"}, "99\n");
+    CHECK_EQ(r.exit_code, 1);
+    CHECK(contains(r.err, "there is no provider number 99"));
+    r = run_sledge({"--workspace", ws.str(), "login"}, "\n");
+    CHECK_EQ(r.exit_code, 1);
+    CHECK(contains(r.err, "cancelled"));
+
+    // sledge logout: any spelling; the others stay; a variable that is still set is mentioned.
+    r = run_sledge({"--workspace", ws.str(), "logout", "gpt"});
+    CHECK(r.ok());
+    CHECK(contains(r.out, "signed out of openai"));
+    CHECK(!load_credential(auth, "openai").has_value());
+    CHECK(load_credential(auth, "groq").has_value());
+    CHECK(load_credential(auth, "custom").has_value());
+    r = run_sledge({"--workspace", ws.str(), "logout", "openai"});
+    CHECK_EQ(r.exit_code, 1);
+    CHECK(contains(r.err, "no saved login for openai"));
+    r = run_sledge({"--workspace", ws.str(), "logout", "nosuchprovider"});
+    CHECK_EQ(r.exit_code, 1);
+    CHECK(contains(r.err, "unknown provider"));
+    {
+        const ScopedEnv groq("GROQ_API_KEY", "gsk-env");
+        r = run_sledge({"--workspace", ws.str(), "logout", "groq"});
+        CHECK(r.ok());
+        CHECK(contains(r.out, "$GROQ_API_KEY is still set and keeps working"));
+    }
+    r = run_sledge({"--workspace", ws.str(), "logout"}, "1\n");  // the menu lists what is saved
+    CHECK(r.ok());
+    CHECK(contains(r.out, "Sign out of a provider"));
+    CHECK_EQ(load_credentials(auth).size(), size_t(1));
+    r = run_sledge({"--workspace", ws.str(), "logout"}, "1\n");
+    CHECK(r.ok());
+    CHECK(load_credentials(auth).empty());
+    r = run_sledge({"--workspace", ws.str(), "logout"});
+    CHECK_EQ(r.exit_code, 1);
+    CHECK(contains(r.err, "no saved logins"));
+    r = run_sledge({"--workspace", ws.str(), "logout", "a", "b"});
+    CHECK_EQ(r.exit_code, 2);
+}
+
+TEST(cli_models_lists_what_the_provider_offers) {
+    if (cli_binary().empty()) return;
+    Scratch home("cli-models-home"), ws("cli-models-ws");
+    CliEnv env(home.str());
+    const std::string auth = home_auth_path(home);
+    std::string err;
+    std::mutex mu;
+    std::vector<http::Request> requests;
+    TestServer api;
+    api.server.route("GET", "/v1/models", [&](const http::Request& req, http::ResponseWriter& w) {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            requests.push_back(req);
+        }
+        w.send_json(200, R"({"data":[{"id":"beta-model"},{"id":"alpha-model"}]})");
+    });
+    REQUIRE(api.start());
+    REQUIRE(save_credential(auth, api_key_login("openrouter", "or-saved-key"), &err));
+
+    // The active provider, with its saved key as the bearer token.
+    proc::Result r = run_sledge({"--workspace", ws.str(), "--provider", "openrouter", "--api-url", api.url("/v1/chat/completions"), "models"});
+    CHECK(r.ok());
+    CHECK_EQ(r.out, std::string("alpha-model\nbeta-model\n"));
+    CHECK(contains(r.err, "openrouter: 2 model(s) from " + api.url("/v1/models")));
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        REQUIRE(requests.size() == 1);
+        CHECK_EQ(requests[0].header("Authorization"), std::string("Bearer or-saved-key"));
+    }
+    r = run_sledge({"--workspace", ws.str(), "--provider", "openrouter", "--api-url", api.url("/v1/chat/completions"), "models", "--json"});
+    CHECK(r.ok());
+    const auto j = json::parse(r.out);
+    REQUIRE(j.has_value());
+    CHECK_EQ((*j)["provider"].as_string(), std::string("openrouter"));
+    CHECK_EQ((*j)["url"].as_string(), api.url("/v1/models"));
+    REQUIRE((*j)["models"].size() == 2);
+    CHECK_EQ((*j)["models"][0]["id"].as_string(), std::string("alpha-model"));
+
+    // The active provider is asked when no name is given; naming it keeps its endpoint (here a local server, no key).
+    r = run_sledge({"--workspace", ws.str(), "--api-url", api.url("/v1/chat/completions"), "models", "local"});
+    CHECK(r.ok());
+    CHECK_EQ(r.out, std::string("alpha-model\nbeta-model\n"));
+    CHECK(contains(r.err, "local: 2 model(s)"));
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        CHECK(requests.back().header("Authorization").empty());
+    }
+    r = run_sledge({"--workspace", ws.str(), "models", "bogus"});
+    CHECK_EQ(r.exit_code, 2);
+    CHECK(contains(r.err, "unknown provider 'bogus'"));
+    r = run_sledge({"--workspace", ws.str(), "--api-url", "http://127.0.0.1:1/v1/chat/completions", "models"});
+    CHECK_EQ(r.exit_code, 1);
+    CHECK(contains(r.err, "Is the local model server running?"));
+    r = run_sledge({"--workspace", ws.str(), "models", "a", "b"});
+    CHECK_EQ(r.exit_code, 2);
+
+    // GitHub Copilot, signed in with a token that is still good: no GitHub request at all, the host comes from the login.
+    MockGitHub gh;
+    gh.models_body = R"({"data":[{"id":"gpt-4.1","model_picker_enabled":true},{"id":"claude-sonnet-4","model_picker_enabled":true}]})";
+    REQUIRE(gh.start());
+    REQUIRE(save_credential(auth, copilot_login("ghu_cli", "cli-copilot-token", 4102444800, gh.base()), &err));
+    r = run_sledge({"--workspace", ws.str(), "models", "copilot"});
+    CHECK(r.ok());
+    CHECK_EQ(r.out, std::string("claude-sonnet-4\ngpt-4.1\n"));
+    const std::vector<http::Request> asked = gh.seen(gh.model_requests);
+    REQUIRE(asked.size() == 1);
+    CHECK_EQ(asked[0].header("Authorization"), std::string("Bearer cli-copilot-token"));
+    check_copilot_headers(asked[0].headers);
+    CHECK_EQ(gh.exchanges(), size_t(0));
+    r = run_sledge({"--workspace", ws.str(), "providers", "--json"});
+    CHECK(!contains(r.out, "cli-copilot-token"));
+    CHECK(!contains(r.out, "ghu_cli"));
+}
+
+TEST(cli_chat_switches_models_and_signs_in_and_out) {
+    if (cli_binary().empty()) return;
+    Scratch home("cli-chat-home"), ws("cli-chat-ws");
+    CliEnv env(home.str());
+    const std::string auth = home_auth_path(home);
+
+    const proc::Result r = run_sledge({"--workspace", ws.str(), "chat", "--no-session"},
+                                      "/model\n"
+                                      "/model openrouter/anthropic/claude-sonnet-4.5\n"
+                                      "/model gpt-5\n"
+                                      "/model copilot\n"
+                                      "/model ollama/llama3.2\n"
+                                      "/model Qwen/Qwen2.5-Coder-32B-Instruct\n"
+                                      "/models bogus\n"
+                                      "/login anthropic\nsk-ant-chat\n\nn\n"
+                                      "/providers\n"
+                                      "/logout anthropic\n"
+                                      "/logout anthropic\n"
+                                      "/login openai\nsk-oa-chat\ngpt-5\ny\n"
+                                      "/model\n"
+                                      "/help\n"
+                                      "/exit\n");
+    CHECK(r.ok());
+    const std::string& out = r.out;
+    // /model: the first line is the default local server, and each spec switches provider and model together.
+    CHECK(contains(out, "provider local, model (server default), http://127.0.0.1:8080/v1/chat/completions (tools: xml"));
+    CHECK(contains(out, "provider openrouter, model anthropic/claude-sonnet-4.5, https://openrouter.ai/api/v1/chat/completions (tools: native"));
+    CHECK(contains(out, "no credentials for openrouter: /login openrouter, or set OPENROUTER_API_KEY"));
+    CHECK(contains(out, "provider openrouter, model gpt-5, https://openrouter.ai/api/v1/chat/completions"));  // a model alone
+    CHECK(contains(out, "provider github-copilot, model gpt-4.1, https://api.githubcopilot.com/chat/completions (tools: native"));
+    CHECK(contains(out, "no credentials for github-copilot: /login github-copilot, or set GITHUB_COPILOT_TOKEN"));
+    CHECK(contains(out, "provider ollama, model llama3.2, http://127.0.0.1:11434/v1/chat/completions (tools: xml"));
+    CHECK(contains(out, "provider ollama, model Qwen/Qwen2.5-Coder-32B-Instruct"));  // not a provider before the slash
+    CHECK(contains(out, "/model <provider>/<model> switches both"));
+    CHECK(contains(out, "unknown provider 'bogus'"));
+    // /login: the key is asked for without being echoed or kept in the output, then it is saved, and n stays put.
+    CHECK(contains(out, "API key for Anthropic (Claude), input hidden:"));
+    CHECK(contains(out, "Saved the Anthropic (Claude) key"));
+    CHECK(contains(out, "Switch to anthropic now? [Y/n]"));
+    CHECK(!contains(out, "sk-ant-chat"));
+    CHECK(!contains(r.err, "sk-ant-chat"));
+    CHECK(!contains(out, "sk-oa-chat"));
+    // /providers shows the login that was just saved.
+    CHECK_EQ(provider_auth(out, "anthropic"), std::string("api_key"));
+    CHECK_EQ(provider_auth(out, "github-copilot"), std::string("none"));
+    CHECK(contains(out, "* ollama"));  // the active provider after n
+    // /logout removes it; a second time says there is none.
+    CHECK(contains(out, "signed out of anthropic"));
+    CHECK(contains(out, "no saved login for anthropic"));
+    // /login with y switches at once to the provider and the model that was saved.
+    CHECK(contains(out, "Switch to openai now? [Y/n]"));
+    CHECK(contains(out, "provider openai, model gpt-5, https://api.openai.com/v1/chat/completions (tools: native"));
+    CHECK(!contains(out, "no credentials for openai"));
+    // /help documents the new commands.
+    for (const char* cmd : {"/model [spec]", "/models [provider]", "/providers ", "/login [provider]", "/logout [provider]", "<provider>/<model>"}) {
+        CHECK(contains(out, cmd));
+    }
+    CHECK(contains(out, "the 17 built-in providers"));
+    CHECK(!load_credential(auth, "anthropic").has_value());
+    REQUIRE(load_credential(auth, "openai").has_value());
+    CHECK_EQ(load_credential(auth, "openai")->api_key, std::string("sk-oa-chat"));
+    CHECK_EQ(load_credential(auth, "openai")->default_model, std::string("gpt-5"));
+}
+
+TEST(cli_chat_lists_models_and_asks_the_saved_logins) {
+    if (cli_binary().empty()) return;
+    Scratch home("cli-chat-models-home"), ws("cli-chat-models-ws");
+    CliEnv env(home.str());
+    TestServer api;
+    api.server.route("GET", "/v1/models", [](const http::Request&, http::ResponseWriter& w) {
+        w.send_json(200, R"({"data":[{"id":"beta-model"},{"id":"alpha-model"}]})");
+    });
+    REQUIRE(api.start());
+    // The model that is in use is marked, and /models <provider> asks another provider.
+    const proc::Result r = run_sledge({"--workspace", ws.str(), "--api-url", api.url("/v1/chat/completions"), "--model", "beta-model", "chat", "--no-session"},
+                                      "/models\n/models nosuch\n/exit\n");
+    CHECK(r.ok());
+    CHECK(contains(r.out, "asking local for its models..."));
+    CHECK(contains(r.out, "  alpha-model\n"));
+    CHECK(contains(r.out, "* beta-model\n"));
+    CHECK(contains(r.out, "2 model(s); /model local/<id> switches"));
+    CHECK(contains(r.out, "unknown provider 'nosuch'"));
+}
+
+TEST(cli_chat_sends_requests_with_the_saved_login) {
+    if (cli_binary().empty()) return;
+    Scratch home("cli-chat-login-home"), ws("cli-chat-login-ws");
+    CliEnv env(home.str());
+    const std::string auth = home_auth_path(home);
+    std::string err;
+
+    // GitHub Copilot: the token from the login (still valid, so GitHub is not asked), at the host the login names,
+    // with the headers Copilot requires, for the model that was saved with it.
+    MockGitHub gh;
+    REQUIRE(gh.start());
+    REQUIRE(save_credential(auth, copilot_login("ghu_cli", "cli-copilot-token", 4102444800, gh.base(), "gpt-5-mini"), &err));
+    proc::Result r = run_sledge({"--workspace", ws.str(), "--provider", "github-copilot", "chat", "--no-session"}, "hello\n/exit\n");
+    CHECK(r.ok());
+    CHECK(contains(r.out, "Hello from Copilot."));
+    const std::vector<http::Request> chats = gh.seen(gh.chat_requests);
+    REQUIRE(chats.size() == 1);
+    CHECK_EQ(chats[0].header("Authorization"), std::string("Bearer cli-copilot-token"));
+    check_copilot_headers(chats[0].headers);
+    const auto body = json::parse(chats[0].body);
+    REQUIRE(body.has_value());
+    CHECK_EQ((*body)["model"].as_string(), std::string("gpt-5-mini"));
+    CHECK(contains(chats[0].body, "hello"));
+    CHECK_EQ(gh.exchanges(), size_t(0));
+
+    // A custom endpoint with its key: the key is a bearer token, and the model comes from the login.
+    std::mutex mu;
+    std::vector<http::Request> seen;
+    TestServer custom;
+    custom.server.route("POST", "/v1/chat/completions", [&](const http::Request& req, http::ResponseWriter& w) {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            seen.push_back(req);
+        }
+        text_reply("Custom says hi.")(w);
+    });
+    REQUIRE(custom.start());
+    REQUIRE(save_credential(auth, api_key_login("custom", "ck-live", "live-model", custom.url("/v1")), &err));
+    r = run_sledge({"--workspace", ws.str(), "--provider", "custom", "chat", "--no-session"}, "hello\n/exit\n");
+    CHECK(r.ok());
+    CHECK(contains(r.out, "Custom says hi."));
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        REQUIRE(seen.size() == 1);
+        CHECK_EQ(seen[0].header("Authorization"), std::string("Bearer ck-live"));
+        CHECK(contains(seen[0].body, "\"live-model\""));
+    }
+    // The saved key and model are the fallbacks: the environment variable wins over the key, --model over the model.
+    REQUIRE(save_credential(auth, api_key_login("openai", "sk-saved", "gpt-5"), &err));
+    r = run_sledge({"--workspace", ws.str(), "--provider", "openai", "--api-url", custom.url("/v1/chat/completions"), "chat", "--no-session"},
+                   "hello\n/exit\n");
+    CHECK(r.ok());
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        REQUIRE(seen.size() == 2);
+        CHECK_EQ(seen[1].header("Authorization"), std::string("Bearer sk-saved"));
+        CHECK(contains(seen[1].body, "\"gpt-5\""));
+    }
+    {
+        const ScopedEnv key("OPENAI_API_KEY", "sk-from-env");
+        r = run_sledge({"--workspace", ws.str(), "--provider", "openai", "--model", "other-model", "--api-url",
+                        custom.url("/v1/chat/completions"), "chat", "--no-session"},
+                       "hello\n/exit\n");
+        CHECK(r.ok());
+        std::lock_guard<std::mutex> lock(mu);
+        REQUIRE(seen.size() == 3);
+        CHECK_EQ(seen[2].header("Authorization"), std::string("Bearer sk-from-env"));
+        CHECK(contains(seen[2].body, "\"other-model\""));
+    }
+}
+
+TEST(cli_tools_cannot_read_the_credentials_file) {
+    if (cli_binary().empty()) return;
+    Scratch home("cli-guard-home"), ws("cli-guard-ws");
+    CliEnv env(home.str());
+    // The credentials file sits inside the workspace on purpose, and is reachable by hard and symbolic link too.
+    const std::string auth = ws.sub("secrets/auth.json");
+    const ScopedEnv where("SLEDGE_AUTH", auth);
+    std::string err;
+    REQUIRE(save_credential(auth, api_key_login("openai", kDummyKey), &err));
+    REQUIRE(save_credential(auth, copilot_login(kDummyGithubToken, kDummyCopilotToken, 4102444800, ""), &err));
+    fs::create_symlink(auth, fs::path(ws.str()) / "link.json");
+    fs::create_hard_link(auth, fs::path(ws.str()) / "hard.json");
+    ws.write("notes.txt", "dummy-0123456789 is only a note\n");
+
+    for (const char* path : {"secrets/auth.json", "link.json", "hard.json"}) {
+        const proc::Result r = run_sledge({"--workspace", ws.str(), "tool", "read_file", json::obj({{"path", path}}).dump()});
+        CHECK_EQ(r.exit_code, 1);
+        CHECK(!leaks(r.out));
+        CHECK(!leaks(r.err));
+        CHECK(contains(r.out, "config file"));
+    }
+    proc::Result r = run_sledge({"--workspace", ws.str(), "tool", "grep_files", R"({"pattern":"dummy-"})"});
+    CHECK(r.ok());
+    CHECK(contains(r.out, "notes.txt:1:"));
+    CHECK(!leaks(r.out));
+    CHECK(!contains(r.out, "hard.json:"));
+    r = run_sledge({"--workspace", ws.str(), "--yes", "tool", "write_file", R"({"path":"hard.json","content":"{}"})"});
+    CHECK_EQ(r.exit_code, 1);
+    // The file the binary itself reads is untouched by all of it.
+    CHECK(load_credential(auth, "openai").has_value());
+    CHECK_EQ(load_credential(auth, "openai")->api_key, std::string(kDummyKey));
+}
+
+// ---- lessons, the skills the agent writes, and the prompt that says where it runs ------------------------------------------
+
+namespace {
+
+std::string today() { return local_time_string(wall_ms(), "%Y-%m-%d"); }
+
+}  // namespace
+
+TEST(lessons_are_saved_listed_and_put_into_the_system_prompt) {
+    Scratch ws("lessons-ws"), home("lessons-home");
+    const tools::Workspace guard(ws.str());
+    const std::string ws_file = tools::lessons_path(ws.str(), home.str(), false);
+    const std::string global_file = tools::lessons_path(ws.str(), home.str(), true);
+    CHECK_EQ(ws_file, ws.str() + "/.sledge/lessons.md");
+    CHECK_EQ(global_file, home.str() + "/.sledge/lessons.md");
+
+    tools::LessonRequest req;
+    req.lesson = "Run thermal_watch before every benchmark";
+    req.evidence = "frame_stats p95 went from 14 ms to 21 ms once the skin temperature hit 41 C";
+    req.guardrail = "Never compare two runs without checking the temperature";
+    json::Value r = tools::save_lesson(guard, home.str(), req);
+    CHECK(r["saved"].as_bool());
+    CHECK_EQ(r["scope"].as_string(), std::string("workspace"));
+    CHECK_EQ(r["lessons"].as_int(), int64_t(1));
+    CHECK_EQ(r["date"].as_string(), today());
+    CHECK(!r.contains("note"));
+    const std::string text = read_text_file(ws_file).value_or(std::string());
+    CHECK(contains(text, "# Sledge lessons"));
+    CHECK(contains(text, "## " + today() + " [workspace]"));
+    CHECK(contains(text, "- Lesson: Run thermal_watch before every benchmark"));
+    CHECK(contains(text, "- Evidence: frame_stats p95 went from 14 ms to 21 ms once the skin temperature hit 41 C"));
+    CHECK(contains(text, "- Guardrail: Never compare two runs without checking the temperature"));
+    CHECK_EQ(perm_bits(ws_file), 0600u);
+
+    // The same lesson again, in other letters, is not saved twice.
+    req.lesson = "RUN thermal_watch BEFORE every benchmark";
+    r = tools::save_lesson(guard, home.str(), req);
+    CHECK(r["duplicate"].as_bool());
+    CHECK(!r["saved"].as_bool());
+    CHECK_EQ(read_text_file(ws_file).value_or(std::string()), text);
+
+    // A global lesson goes to ~/.sledge, outside the workspace; saving without evidence says so.
+    tools::LessonRequest device;
+    device.lesson = "Termux: pkg install ninja before cmake --build";
+    device.global = true;
+    r = tools::save_lesson(guard, home.str(), device);
+    CHECK(r["saved"].as_bool());
+    CHECK_EQ(r["scope"].as_string(), std::string("global"));
+    CHECK(contains(r["note"].as_string(), "without evidence"));
+    CHECK(contains(read_text_file(global_file).value_or(std::string()), "## " + today() + " [global]"));
+
+    // A lesson is a short note: empty, over-long and multi-line text is refused or folded into one line.
+    tools::LessonRequest bad;
+    CHECK(tools::save_lesson(guard, home.str(), bad).contains("error"));
+    bad.lesson = std::string(601, 'x');
+    CHECK(contains(tools::save_lesson(guard, home.str(), bad)["error"].as_string(), "keep it under 600"));
+    bad.lesson = "fine";
+    bad.evidence = std::string(401, 'e');
+    CHECK(contains(tools::save_lesson(guard, home.str(), bad)["error"].as_string(), "evidence"));
+    bad.evidence.clear();
+    bad.guardrail = std::string(301, 'g');
+    CHECK(contains(tools::save_lesson(guard, home.str(), bad)["error"].as_string(), "guardrail"));
+    tools::LessonRequest inject;
+    inject.lesson = "first line\n## 2020-01-01 [global]\n- Lesson: injected";
+    inject.evidence = "e\r\n- Guardrail: sneaky";
+    REQUIRE(tools::save_lesson(guard, home.str(), inject)["saved"].as_bool());
+    const std::vector<tools::Lesson> parsed = tools::parse_lessons(read_text_file(ws_file).value_or(std::string()), false);
+    REQUIRE(parsed.size() == 2);  // a field can never start an entry of its own
+    CHECK(contains(parsed[1].text, "## 2020-01-01 [global]"));
+    CHECK(parsed[1].guardrail.empty());
+
+    // list_lessons: global first (as in the prompt), filtered by scope, the newest N.
+    const json::Value list = tools::list_lessons(guard, home.str(), "all", 50);
+    REQUIRE(list["lessons"].size() == 3);
+    CHECK_EQ(list["total"].as_int(), int64_t(3));
+    CHECK_EQ(list["lessons"][0]["scope"].as_string(), std::string("global"));
+    CHECK_EQ(list["lessons"][1]["lesson"].as_string(), std::string("Run thermal_watch before every benchmark"));
+    CHECK_EQ(list["lessons"][1]["date"].as_string(), today());
+    CHECK(contains(list["lessons"][1]["evidence"].as_string(), "41 C"));
+    CHECK_EQ(list["lessons"][1]["guardrail"].as_string(), std::string("Never compare two runs without checking the temperature"));
+    CHECK_EQ(tools::list_lessons(guard, home.str(), "workspace", 50)["lessons"].size(), size_t(2));
+    CHECK_EQ(tools::list_lessons(guard, home.str(), "global", 50)["lessons"].size(), size_t(1));
+    CHECK(tools::list_lessons(guard, home.str(), "bogus", 50).contains("error"));
+    const json::Value newest = tools::list_lessons(guard, home.str(), "workspace", 1);
+    REQUIRE(newest["lessons"].size() == 1);
+    CHECK(contains(newest["lessons"][0]["lesson"].as_string(), "first line"));
+    CHECK(newest["truncated"].as_bool());
+    const std::string shown = tools::format_lessons_text(list);
+    CHECK(contains(shown, "global (" + global_file + "):"));
+    CHECK(contains(shown, "workspace (" + tools::lessons_path(guard.root(), home.str(), false) + "):"));  // root() is resolved
+    CHECK(contains(shown, "evidence: frame_stats p95"));
+    CHECK(contains(shown, "guardrail: Never compare"));
+    Scratch other_ws("lessons-none-ws"), other_home("lessons-none-home");
+    const tools::Workspace none(other_ws.str());
+    CHECK(contains(tools::format_lessons_text(tools::list_lessons(none, other_home.str(), "all", 50)), "no lessons yet"));
+
+    // Both files go into the system prompt, the device's first so the project has the last word.
+    const tools::LessonsContext ctx = tools::load_lessons(ws.str(), home.str(), &guard);
+    REQUIRE(ctx.sections.size() == 2);
+    CHECK(ctx.sections[0].global);
+    CHECK_EQ(ctx.sections[0].label, std::string("~/.sledge/lessons.md"));
+    CHECK_EQ(ctx.sections[1].label, std::string(".sledge/lessons.md"));
+    CHECK_EQ(ctx.sections[1].total, size_t(2));
+    CHECK_EQ(ctx.sections[1].shown, size_t(2));
+    CHECK(contains(ctx.sections[1].text,
+                   "- " + today() + ": Run thermal_watch before every benchmark Evidence: frame_stats p95 went from 14 ms to 21 ms "
+                   "once the skin temperature hit 41 C Guardrail: Never compare two runs without checking the temperature"));
+    const ScopedEnv h("HOME", home.str());
+    AgentRig rig(ws.str());
+    ag::Agent agent(rig.cfg, rig.registry, rig.shell, rig.workspace);
+    const std::string prompt = agent.system_prompt();
+    CHECK(contains(prompt, "# Lessons"));
+    const size_t at_global = prompt.find("## ~/.sledge/lessons.md (global)");
+    const size_t at_workspace = prompt.find("## .sledge/lessons.md (workspace)");
+    CHECK(at_global != std::string::npos);
+    CHECK(at_workspace != std::string::npos);
+    CHECK(at_global < at_workspace);
+    CHECK(contains(prompt, "Termux: pkg install ninja before cmake --build"));
+    CHECK(contains(prompt, "Run thermal_watch before every benchmark"));
+    CHECK(contains(prompt, "save_lesson"));  // and how to add to them
+    // No lessons, no section.
+    AgentRig plain_rig(other_ws.str());
+    const ScopedEnv other("HOME", other_home.str());
+    ag::Agent fresh(plain_rig.cfg, plain_rig.registry, plain_rig.shell, plain_rig.workspace);
+    CHECK(!contains(fresh.system_prompt(), "# Lessons"));
+}
+
+TEST(lessons_files_can_be_edited_by_hand) {
+    const std::string text =
+        "# Sledge lessons\n\nIntro text that is not a lesson.\n\n"
+        "## 2026-12-01 [workspace]\n- Lesson: A\n- Evidence: B\n- Guardrail: C\n\n"
+        "## Prefer cmake presets\nThey keep flags in one place.\n- And they are faster to type\n\n"
+        "## \n- Lesson: no date\n";
+    const std::vector<tools::Lesson> entries = tools::parse_lessons(text, true);
+    REQUIRE(entries.size() == 3);
+    CHECK_EQ(entries[0].date, std::string("2026-12-01"));
+    CHECK_EQ(entries[0].text, std::string("A"));
+    CHECK_EQ(entries[0].evidence, std::string("B"));
+    CHECK_EQ(entries[0].guardrail, std::string("C"));
+    CHECK(entries[0].global);
+    CHECK(entries[1].date.empty());
+    CHECK_EQ(entries[1].text, std::string("Prefer cmake presets They keep flags in one place. And they are faster to type"));
+    CHECK_EQ(entries[2].text, std::string("no date"));
+    CHECK_EQ(tools::render_lesson(entries[0]), std::string("- 2026-12-01: A Evidence: B Guardrail: C"));
+    CHECK_EQ(tools::render_lesson(entries[2]), std::string("- no date"));
+    tools::Lesson long_one;
+    long_one.text = std::string(3000, 'y');
+    const std::string rendered = tools::render_lesson(long_one);
+    CHECK(rendered.size() <= 1200);
+    CHECK(rendered.size() > 1100);
+    CHECK(rendered.substr(rendered.size() - 3) == "...");
+    CHECK_EQ(tools::format_lesson(entries[0], "global"), std::string("## 2026-12-01 [global]\n- Lesson: A\n- Evidence: B\n- Guardrail: C\n"));
+
+    // A file with no headings at all is one lesson per line, titles and blank lines aside.
+    const std::vector<tools::Lesson> plain = tools::parse_lessons("# My notes\n\n- Use ninja\n* Check thermals\nPlain third line\n", false);
+    REQUIRE(plain.size() == 3);
+    CHECK_EQ(plain[0].text, std::string("Use ninja"));
+    CHECK_EQ(plain[1].text, std::string("Check thermals"));
+    CHECK_EQ(plain[2].text, std::string("Plain third line"));
+    CHECK(tools::parse_lessons("", false).empty());
+
+    // The agent reads such a file like any other, and a directory or the home directory itself is no trouble.
+    Scratch ws("lessons-hand-ws"), home("lessons-hand-home");
+    home.write(".sledge/lessons.md", "- Use ninja\n- Check thermals\n");
+    const tools::Workspace guard(ws.str());
+    const tools::LessonsContext ctx = tools::load_lessons(ws.str(), home.str(), &guard);
+    REQUIRE(ctx.sections.size() == 1);
+    CHECK(ctx.sections[0].global);
+    CHECK_EQ(ctx.sections[0].text, std::string("- Use ninja\n- Check thermals"));
+    const tools::LessonsContext same = tools::load_lessons(home.str(), home.str(), nullptr);  // workspace == home
+    CHECK_EQ(same.sections.size(), size_t(1));
+    fs::create_directories(fs::path(ws.str()) / ".sledge/lessons.md");  // not a file: skipped, and no save goes there
+    CHECK_EQ(tools::load_lessons(ws.str(), home.str(), &guard).sections.size(), size_t(1));
+    tools::LessonRequest req;
+    req.lesson = "x";
+    CHECK(contains(tools::save_lesson(guard, home.str(), req)["error"].as_string(), "not a regular file"));
+}
+
+TEST(lessons_that_do_not_fit_keep_the_newest_and_say_how_many_were_left_out) {
+    Scratch ws("lessons-big-ws"), home("lessons-big-home");
+    std::string big = "# Sledge lessons\n";
+    for (int i = 1; i <= 300; ++i) {
+        big += strf("\n## 2026-01-%02d [workspace]\n- Lesson: lesson number %03d with some padding text that takes up room in the prompt\n",
+                    i % 28 + 1, i);
+    }
+    ws.write(".sledge/lessons.md", big);
+    home.write(".sledge/lessons.md", big);
+    const tools::Workspace guard(ws.str());
+    const tools::LessonsContext ctx = tools::load_lessons(ws.str(), home.str(), &guard);
+    size_t bytes = 0;
+    const tools::LessonSection* project = nullptr;
+    for (const tools::LessonSection& s : ctx.sections) {
+        bytes += s.text.size();
+        if (!s.global) project = &s;
+    }
+    CHECK(bytes <= tools::kLessonsPromptBytes);  // the files together stay within the budget
+    REQUIRE(project != nullptr);  // the workspace's lessons are served first
+    CHECK_EQ(project->total, size_t(300));
+    CHECK(project->shown > 0 && project->shown < 300);
+    CHECK(project->text.rfind("- (" + std::to_string(300 - project->shown) + " older lesson(s) are not shown; they are in .sledge/lessons.md)", 0) == 0);
+    CHECK(contains(project->text, "lesson number 300"));  // the newest are kept
+    CHECK(!contains(project->text, "lesson number 001"));
+
+    // A small file is not touched.
+    Scratch small_ws("lessons-small-ws"), small_home("lessons-small-home");
+    small_ws.write(".sledge/lessons.md", "## 2026-01-01 [workspace]\n- Lesson: only one\n");
+    const tools::LessonsContext small = tools::load_lessons(small_ws.str(), small_home.str(), nullptr);
+    REQUIRE(small.sections.size() == 1);
+    CHECK(!contains(small.sections[0].text, "older lesson"));
+}
+
+TEST(manage_skill_creates_updates_and_deletes_skills_that_read_skill_finds) {
+    Scratch ws("skill-ws"), home("skill-home"), src("skill-src");
+    const tools::Workspace guard(ws.str());
+    const ScopedEnv h("HOME", home.str());
+    const std::string file = ws.sub(".sledge/skills/thermal-benchmark/SKILL.md");
+
+    tools::SkillRequest req;
+    req.action = "create";
+    req.name = "thermal-benchmark";
+    req.description = "Benchmark without thermal throttling";
+    req.content = "1. Run thermal_watch.\n2. Wait until the skin temperature is below 35 C.\n3. Run frame_stats.\n";
+    json::Value r = tools::manage_skill(guard, home.str(), req);
+    CHECK_EQ(r["action"].as_string(), std::string("created"));
+    CHECK_EQ(r["scope"].as_string(), std::string("workspace"));
+    CHECK_EQ(read_text_file(file).value_or(std::string()),
+             std::string("---\nname: thermal-benchmark\ndescription: Benchmark without thermal throttling\n---\n\n"
+                         "1. Run thermal_watch.\n2. Wait until the skin temperature is below 35 C.\n3. Run frame_stats.\n"));
+
+    // It is a skill like any other: listed, and readable through the tool the model uses.
+    const std::vector<tools::Skill> skills = tools::discover_skills(ws.str(), home.str(), &guard);
+    REQUIRE(skills.size() == 1);
+    CHECK_EQ(skills[0].name, std::string("thermal-benchmark"));
+    CHECK_EQ(skills[0].description, std::string("Benchmark without thermal throttling"));
+    const tools::ToolRegistry reg = tools::build_default_registry();
+    DeviceShell shell;
+    tools::ToolEnv env{shell, guard, nullptr, nullptr};
+    tools::ToolResult t = reg.call("read_skill", json::obj({{"name", "thermal-benchmark"}}), env);
+    CHECK(t.ok);
+    CHECK(contains(t.data["content"].as_string(), "Wait until the skin temperature is below 35 C."));
+
+    // update keeps whatever the request leaves out.
+    req.action = "update";
+    req.description = "Benchmark a game without thermal throttling";
+    req.content.clear();
+    r = tools::manage_skill(guard, home.str(), req);
+    CHECK_EQ(r["action"].as_string(), std::string("updated"));
+    std::string text = read_text_file(file).value_or(std::string());
+    CHECK(contains(text, "description: Benchmark a game without thermal throttling"));
+    CHECK(contains(text, "3. Run frame_stats."));
+    req.description.clear();
+    req.content = "Just run frame_stats.";
+    REQUIRE(!tools::manage_skill(guard, home.str(), req).contains("error"));
+    text = read_text_file(file).value_or(std::string());
+    CHECK(contains(text, "description: Benchmark a game without thermal throttling"));
+    CHECK(contains(text, "Just run frame_stats."));
+    CHECK(!contains(text, "thermal_watch"));
+    req.content.clear();
+    CHECK(contains(tools::manage_skill(guard, home.str(), req)["error"].as_string(), "nothing to update"));
+
+    // Frontmatter in the content is tolerated, and gives the description when none is passed.
+    tools::SkillRequest fm;
+    fm.action = "create";
+    fm.name = "from-frontmatter";
+    fm.content = "---\nname: ignored\ndescription: Taken from the frontmatter\n---\nBody text.\n";
+    r = tools::manage_skill(guard, home.str(), fm);
+    CHECK_EQ(r["description"].as_string(), std::string("Taken from the frontmatter"));
+    CHECK(contains(read_text_file(ws.sub(".sledge/skills/from-frontmatter/SKILL.md")).value_or(std::string()), "name: from-frontmatter"));
+
+    // Refusals say what to do instead, and write nothing.
+    const auto refused = [&](tools::SkillRequest bad, const char* why, const char* or_why = nullptr) {
+        const json::Value e = tools::manage_skill(guard, home.str(), bad);
+        const std::string message = e["error"].as_string();
+        if (!e.contains("error") || !(contains(message, why) || (or_why && contains(message, or_why)))) {
+            sledge_test::report(__FILE__, __LINE__, std::string("expected '") + why + "' for " + bad.action + " " + bad.name + ", got " + e.dump());
+        }
+    };
+    tools::SkillRequest again = req;
+    again.action = "create";
+    again.content = "x";
+    refused(again, "already exists: use action update");
+    again.name = "Thermal-Benchmark";  // a case-insensitive file system already finds the first one under this name
+    refused(again, "differ only in case", "already exists");
+    for (const char* name : {"", "../evil", "a b", ".hidden", "x/y"}) {
+        tools::SkillRequest bad = again;
+        bad.name = name;
+        refused(bad, "not a usable skill name");
+    }
+    {
+        tools::SkillRequest bad = again;
+        bad.name = std::string(65, 'n');
+        refused(bad, "not a usable skill name");
+        bad.name = "fine-name";
+        bad.action = "bogus";
+        refused(bad, "action must be create, update or delete");
+        bad.action = "create";
+        bad.description.clear();
+        bad.content = "body";
+        refused(bad, "needs a one-line description");
+        bad.description = "desc";
+        bad.content.clear();
+        refused(bad, "needs content");
+        bad.content = "body";
+        bad.description = std::string(201, 'd');
+        refused(bad, "keep it to one line under 200");
+        bad.description = "desc";
+        bad.content = std::string(tools::kMaxManagedSkillBytes + 1, 'c');
+        refused(bad, "keep it under");
+        bad.action = "update";
+        bad.content = "body";
+        refused(bad, "there is no workspace skill named 'fine-name'");
+        bad.action = "delete";
+        refused(bad, "there is no workspace skill named 'fine-name'");
+    }
+    CHECK_EQ(join(list_directory(ws.sub(".sledge/skills")), ","), std::string("from-frontmatter,thermal-benchmark"));
+
+    // The device's skills live in ~/.sledge/skills.
+    tools::SkillRequest global;
+    global.action = "create";
+    global.name = "device-notes";
+    global.description = "Notes about this device";
+    global.content = "Shared storage is /sdcard.";
+    global.global = true;
+    r = tools::manage_skill(guard, home.str(), global);
+    CHECK_EQ(r["scope"].as_string(), std::string("global"));
+    CHECK(path_exists(home.sub(".sledge/skills/device-notes/SKILL.md")));
+    CHECK_EQ(tools::discover_skills(ws.str(), home.str(), &guard).size(), size_t(3));
+
+    // delete removes the file and its directory, unless something else lives there.
+    tools::SkillRequest del;
+    del.action = "delete";
+    del.name = "from-frontmatter";
+    r = tools::manage_skill(guard, home.str(), del);
+    CHECK_EQ(r["action"].as_string(), std::string("deleted"));
+    CHECK(r["removed_dir"].as_bool());
+    CHECK(!path_exists(ws.sub(".sledge/skills/from-frontmatter")));
+    ws.write(".sledge/skills/keep/extra.txt", "kept\n");
+    tools::SkillRequest keep;
+    keep.action = "create";
+    keep.name = "keep";
+    keep.description = "d";
+    keep.content = "b";
+    REQUIRE(!tools::manage_skill(guard, home.str(), keep).contains("error"));
+    del.name = "keep";
+    r = tools::manage_skill(guard, home.str(), del);
+    CHECK(!r["removed_dir"].as_bool());
+    CHECK(path_exists(ws.sub(".sledge/skills/keep/extra.txt")));
+    CHECK(tools::manage_skill(guard, home.str(), del).contains("error"));  // already gone
+
+    // A skill that comes from an installed package is not changed; a skill of the same name overrides it.
+    make_package_source(src);
+    REQUIRE(tools::install_package(home.str(), src.str(), {}, &guard).ok);
+    tools::SkillRequest pkg;
+    pkg.action = "update";
+    pkg.name = "vulkan";
+    pkg.description = "changed";
+    pkg.content = "changed";
+    CHECK(contains(tools::manage_skill(guard, home.str(), pkg)["error"].as_string(), "comes from the installed package 'gfx-tools'"));
+    pkg.action = "delete";
+    CHECK(contains(tools::manage_skill(guard, home.str(), pkg)["error"].as_string(), "sledge pkg remove gfx-tools"));
+    pkg.action = "create";
+    CHECK(!tools::manage_skill(guard, home.str(), pkg).contains("error"));
+
+    // As tools: manage_skill asks first, the lesson tools do not, and a bad scope is refused.
+    CHECK_EQ(reg.approval_reason("manage_skill", json::obj({{"action", "create"}, {"name", "x"}})), std::string("create workspace skill x"));
+    CHECK_EQ(reg.approval_reason("manage_skill", json::obj({{"action", "delete"}, {"name", "y"}, {"scope", "global"}})),
+             std::string("delete global skill y"));
+    CHECK(reg.approval_reason("save_lesson", json::obj({{"lesson", "x"}})).empty());
+    CHECK(reg.approval_reason("list_lessons", json::Value::object()).empty());
+    CHECK(!reg.call("manage_skill", json::obj({{"action", "create"}, {"name", "z"}, {"scope", "everywhere"}}), env).ok);
+    CHECK(!reg.call("save_lesson", json::obj({{"lesson", "x"}, {"scope", "everywhere"}}), env).ok);
+    t = reg.call("save_lesson", json::obj({{"lesson", "Use ninja"}, {"evidence", "build time"}, {"scope", "global"}}), env);
+    CHECK(t.ok);
+    CHECK(contains(read_text_file(home.sub(".sledge/lessons.md")).value_or(std::string()), "- Lesson: Use ninja"));
+    t = reg.call("list_lessons", json::Value::object(), env);
+    CHECK(t.ok);
+    CHECK_EQ(t.data["lessons"].size(), size_t(1));
+}
+
+TEST(system_prompt_tells_the_agent_where_it_runs_and_never_to_use_adb_on_the_device) {
+    ag::PromptContext pc{"Pixel 9, Android 16", "shell", "/data/data/com.termux/files/home/proj", "", {}, {}};
+    pc.on_android = true;
+    pc.shell_mode = Privilege::Rish;
+    pc.termux_prefix = "/data/data/com.termux/files/usr";
+    std::string p = ag::build_system_prompt(pc);
+    CHECK(contains(p, "You are Sledge, an Android native-development and game-performance agent running on the device itself."));
+    CHECK(contains(p, "# You are on the device"));
+    CHECK(contains(p, "ALREADY running directly inside the Android device (in Termux)"));
+    CHECK(contains(p, "NEVER run `adb`"));
+    CHECK(contains(p, "PREFIX is /data/data/com.termux/files/usr"));
+    CHECK(contains(p, "pkg install"));
+    CHECK(contains(p, "/sdcard/Download"));
+    CHECK(contains(p, "Shizuku's rish"));
+    CHECK(!contains(p, "# Device access"));
+    // Every prompt asks the agent to learn as it goes.
+    CHECK(contains(p, "save_lesson"));
+    CHECK(contains(p, "manage_skill"));
+
+    pc.shell_mode = Privilege::Su;
+    p = ag::build_system_prompt(pc);
+    CHECK(contains(p, "as root through su"));
+    CHECK(!contains(p, "Shizuku's rish"));
+    pc.shell_mode = Privilege::Direct;
+    p = ag::build_system_prompt(pc);
+    CHECK(contains(p, "say that Shizuku (rish) or root is needed"));
+    pc.termux_prefix.clear();  // an adb shell on the device, not Termux
+    p = ag::build_system_prompt(pc);
+    CHECK(contains(p, "inside the Android device (in an Android shell)"));
+    CHECK(!contains(p, "PREFIX is"));
+    CHECK(contains(p, "NEVER run `adb`"));
+
+    // A development computer with the device attached over adb: adb is how the device is reached.
+    pc.on_android = false;
+    pc.shell_mode = Privilege::Adb;
+    p = ag::build_system_prompt(pc);
+    CHECK(contains(p, "# Device access"));
+    CHECK(contains(p, "attached over adb"));
+    CHECK(!contains(p, "NEVER run `adb`"));
+    CHECK(!contains(p, "running on the device itself"));
+    pc.on_android = true;  // adb mode wins: the device is somewhere else
+    p = ag::build_system_prompt(pc);
+    CHECK(contains(p, "# Device access"));
+    CHECK(!contains(p, "# You are on the device"));
+    // A computer with no device in the picture: neither block.
+    pc.on_android = false;
+    pc.shell_mode = Privilege::Direct;
+    p = ag::build_system_prompt(pc);
+    CHECK(!contains(p, "# You are on the device"));
+    CHECK(!contains(p, "# Device access"));
+    CHECK(!contains(p, "running on the device itself"));
+
+    // What /reflect sends.
+    const std::string reflect = tools::reflection_prompt("");
+    for (const char* needle : {"Reflect on this session so far", "save_lesson", "manage_skill", "Call list_lessons first", "save nothing"}) {
+        CHECK(contains(reflect, needle));
+    }
+    CHECK(!contains(reflect, "Focus on:"));
+    CHECK(tools::reflection_prompt("  cmake presets ").size() > reflect.size());
+    CHECK(contains(tools::reflection_prompt("  cmake presets "), "\n\nFocus on: cmake presets"));
+}
+
+TEST(agent_learns_mid_conversation_and_the_next_request_already_carries_the_lesson) {
+    Scratch ws("learn-ws"), home("learn-home");
+    const ScopedEnv h("HOME", home.str());
+    ScriptedModel model;
+    model.replies = {call_reply("", "Saving what I learned.",
+                                {{"c1", "save_lesson",
+                                  R"({"lesson":"Always run thermal_watch before a benchmark","evidence":"throttled at 41 C skin temperature"})"}}),
+                     text_reply("Saved.")};
+    REQUIRE(model.start());
+    AgentRig rig(ws.str(), model.url());
+    ag::Agent agent(rig.cfg, rig.registry, rig.shell, rig.workspace);
+    Recorder rec;
+    const ag::RunResult res = agent.run("benchmark it", rec, nullptr);
+    CHECK(res.error.empty());
+    CHECK_EQ(res.final_text, std::string("Saved."));
+    CHECK_EQ(join(rec.tool_names, ","), std::string("save_lesson:ok"));
+    const std::vector<std::string> bodies = model.bodies();
+    REQUIRE(bodies.size() == 2);
+    const auto system_of = [](const std::string& body) {
+        const auto j = json::parse(body);
+        return j ? (*j)["messages"][0]["content"].as_string() : std::string();
+    };
+    CHECK(!contains(system_of(bodies[0]), "# Lessons"));
+    CHECK(!contains(system_of(bodies[0]), "Always run thermal_watch"));
+    // The conversation that wrote it already follows it from the next request on.
+    CHECK(contains(system_of(bodies[1]), "# Lessons"));
+    CHECK(contains(system_of(bodies[1]), "Always run thermal_watch before a benchmark"));
+    CHECK(contains(system_of(bodies[1]), "throttled at 41 C skin temperature"));
+    CHECK(contains(agent.system_prompt(), "Always run thermal_watch before a benchmark"));
+    // And so does the next session.
+    AgentRig later_rig(ws.str());
+    ag::Agent later(later_rig.cfg, later_rig.registry, later_rig.shell, later_rig.workspace);
+    CHECK(contains(later.system_prompt(), "Always run thermal_watch before a benchmark"));
+}
+
+TEST(cli_chat_lessons_and_reflect_commands) {
+    if (cli_binary().empty()) return;
+    Scratch home("cli-lessons-home"), ws("cli-lessons-ws");
+    ScriptedModel model;
+    model.replies = {text_reply("Hi."), text_reply("Nothing worth saving.")};
+    REQUIRE(model.start());
+    CliEnv env(home.str());
+    {
+        const tools::Workspace guard(ws.str());
+        tools::LessonRequest project;
+        project.lesson = "Project lesson alpha";
+        project.evidence = "proof alpha";
+        REQUIRE(tools::save_lesson(guard, home.str(), project)["saved"].as_bool());
+        tools::LessonRequest device;
+        device.lesson = "Device lesson beta";
+        device.guardrail = "Never forget beta";
+        device.global = true;
+        REQUIRE(tools::save_lesson(guard, home.str(), device)["saved"].as_bool());
+    }
+    const proc::Result r = run_sledge({"--workspace", ws.str(), "--api-url", model.url(), "chat", "--no-session"},
+                                      "/reflect\n"
+                                      "hello\n"
+                                      "/reflect cmake presets\n"
+                                      "/lessons\n"
+                                      "/lessons workspace\n"
+                                      "/lessons nope\n"
+                                      "/help\n"
+                                      "/exit\n");
+    CHECK(r.ok());
+    // A fresh conversation has nothing to reflect on, and no request is sent for it.
+    CHECK(contains(r.out, "nothing to reflect on yet: work on something first"));
+    CHECK(contains(r.out, "reflecting on this session (it may call save_lesson and manage_skill)"));
+    const std::vector<std::string> bodies = model.bodies();
+    REQUIRE(bodies.size() == 2);
+    CHECK(contains(bodies[0], "Project lesson alpha"));  // the lessons are in the system prompt from the first request
+    CHECK(contains(bodies[0], "Device lesson beta"));
+    CHECK(contains(bodies[1], "Reflect on this session so far"));
+    CHECK(contains(bodies[1], "Focus on: cmake presets"));
+    CHECK(contains(r.out, "Nothing worth saving."));
+    // /lessons: both scopes, with the evidence and guardrail, or one scope.
+    CHECK(contains(r.out, "global (" + home.sub(".sledge/lessons.md") + "):"));
+    CHECK(contains(r.out, "Device lesson beta"));
+    CHECK(contains(r.out, "guardrail: Never forget beta"));
+    CHECK(contains(r.out, "Project lesson alpha"));
+    CHECK(contains(r.out, "evidence: proof alpha"));
+    CHECK(contains(r.out, "scope must be workspace, global or all"));
+    CHECK(contains(r.out, "/lessons [scope]"));
+    CHECK(contains(r.out, "/reflect [focus]"));
+}
+
+TEST(cli_tools_save_lessons_and_manage_skills) {
+    if (cli_binary().empty()) return;
+    Scratch home("cli-learn-home"), ws("cli-learn-ws");
+    CliEnv env(home.str());
+    proc::Result r = run_sledge({"--workspace", ws.str(), "tool", "save_lesson",
+                                 R"({"lesson":"Use ninja","evidence":"build time 40 s instead of 3 min","scope":"global"})"});
+    CHECK(r.ok());
+    CHECK(contains(r.out, "\"saved\": true"));
+    CHECK(contains(read_text_file(home.sub(".sledge/lessons.md")).value_or(std::string()), "- Lesson: Use ninja"));
+    r = run_sledge({"--workspace", ws.str(), "tool", "list_lessons"});
+    CHECK(r.ok());
+    CHECK(contains(r.out, "Use ninja"));
+
+    const char* create = R"({"action":"create","name":"ninja-build","description":"Build with ninja","content":"Run cmake -G Ninja."})";
+    r = run_sledge({"--workspace", ws.str(), "tool", "manage_skill", create});  // asks first, and nobody answers
+    CHECK_EQ(r.exit_code, 1);
+    CHECK(contains(r.err, "not approved"));
+    CHECK(!path_exists(ws.sub(".sledge/skills/ninja-build/SKILL.md")));
+    r = run_sledge({"--workspace", ws.str(), "--yes", "tool", "manage_skill", create});
+    CHECK(r.ok());
+    CHECK(path_exists(ws.sub(".sledge/skills/ninja-build/SKILL.md")));
+    r = run_sledge({"--workspace", ws.str(), "tool", "read_skill", R"({"name":"ninja-build"})"});
+    CHECK(r.ok());
+    CHECK(contains(r.out, "Run cmake -G Ninja."));
+    r = run_sledge({"--workspace", ws.str(), "tools"});
+    CHECK(r.ok());
+    for (const char* name : {"save_lesson", "list_lessons", "manage_skill"}) CHECK(contains(r.out, name));
 }
 
 TEST_MAIN()

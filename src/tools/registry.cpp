@@ -7,6 +7,7 @@
 #include "core/util.hpp"
 #include "tools/device_probe.hpp"
 #include "tools/frame_stats.hpp"
+#include "tools/learn.hpp"
 #include "tools/logcat_inspect.hpp"
 #include "tools/perfetto_capture.hpp"
 #include "tools/skills.hpp"
@@ -560,6 +561,91 @@ ToolRegistry build_default_registry() {
                  return "skill " + r.get("name").as_string() + strf(" (%zu bytes)", r.get("content").as_string().size());
              },
              {}});
+
+    reg.add({"save_lesson",
+             "Save a durable lesson for future sessions: something you verified in this session that will matter again "
+             "(a device quirk, a build step that works, a trap that cost you turns). It is appended to "
+             "<workspace>/.sledge/lessons.md (scope workspace, the default) or ~/.sledge/lessons.md (scope global: every "
+             "project on this device), and later conversations start with it in their system prompt. Keep it to a "
+             "sentence or two, put the proof in evidence (the measurement, error text or command result), and add a "
+             "guardrail when a rule would have prevented the mistake. Never save guesses, one-off facts, or anything "
+             "that is already in AGENTS.md or the lessons.",
+             schema(json::obj({{"lesson", prop("string", "The lesson in one or two sentences (at most 600 bytes)")},
+                               {"evidence", prop("string", "What proves it: a measurement, error or command result (at most 400 bytes)")},
+                               {"guardrail", prop("string", "Optional rule that prevents the mistake, e.g. \"Never ...\" (at most 300 bytes)")},
+                               {"scope", enum_prop({"workspace", "global"},
+                                                   "workspace: this project (default); global: every project on this device")}}),
+                    {"lesson"}),
+             [](const json::Value& a, ToolEnv& env) {
+                 const std::string scope = to_lower(trim(str(a, "scope", "workspace")));
+                 if (!scope.empty() && scope != "workspace" && scope != "global") {
+                     return json::obj({{"error", "scope must be workspace or global"}});
+                 }
+                 LessonRequest r;
+                 r.lesson = str(a, "lesson");
+                 r.evidence = str(a, "evidence");
+                 r.guardrail = str(a, "guardrail");
+                 r.global = scope == "global";
+                 return save_lesson(env.workspace, home_dir(), r);
+             },
+             [](const json::Value& r) {
+                 if (r.contains("error")) return "error: " + r.get("error").as_string();
+                 if (r.get("duplicate").as_bool()) return std::string("already saved");
+                 return strf("saved a %s lesson (%lld in %s)", r.get("scope").as_string().c_str(),
+                             static_cast<long long>(r.get("lessons").as_int()), r.get("path").as_string().c_str());
+             },
+             {}});
+
+    reg.add({"list_lessons",
+             "List the lessons saved so far, oldest first: date, scope, lesson, evidence and guardrail. Check them "
+             "before you save a new one so you do not repeat yourself.",
+             schema(json::obj({{"scope", enum_prop({"all", "workspace", "global"}, "Which lessons (default all)")},
+                               {"limit", prop("integer", "Newest N per scope (default 50)")}})),
+             [](const json::Value& a, ToolEnv& env) {
+                 return list_lessons(env.workspace, home_dir(), str(a, "scope", "all"), integer(a, "limit", 50));
+             },
+             [](const json::Value& r) {
+                 if (r.contains("error")) return "error: " + r.get("error").as_string();
+                 return strf("%zu lesson(s)", r.get("lessons").size());
+             },
+             {}});
+
+    reg.add({"manage_skill",
+             "Write down a procedure you worked out as a skill, so that later sessions can load it with read_skill: "
+             "create, update or delete <workspace>/.sledge/skills/<name>/SKILL.md (scope workspace, the default) or "
+             "~/.sledge/skills/<name>/SKILL.md (scope global). A skill is a one-line description plus Markdown "
+             "instructions (when to use it, the exact steps and commands, how to verify). Create one only for a "
+             "repeatable, multi-step job you have actually done; use save_lesson for a single fact. update keeps the "
+             "description or the content you leave out. Skills from installed packages cannot be changed here.",
+             schema(json::obj({{"action", enum_prop({"create", "update", "delete"}, "What to do")},
+                               {"name", prop("string", "Skill name: letters, digits, '-', '_' and '.', at most 64")},
+                               {"scope", enum_prop({"workspace", "global"},
+                                                   "workspace: this project (default); global: every project on this device")},
+                               {"description", prop("string", "One line: what the skill is for and when to use it")},
+                               {"content", prop("string", "The instructions as Markdown, without frontmatter")}}),
+                    {"action", "name"}),
+             [](const json::Value& a, ToolEnv& env) {
+                 const std::string scope = to_lower(trim(str(a, "scope", "workspace")));
+                 if (!scope.empty() && scope != "workspace" && scope != "global") {
+                     return json::obj({{"error", "scope must be workspace or global"}});
+                 }
+                 SkillRequest r;
+                 r.action = str(a, "action");
+                 r.name = str(a, "name");
+                 r.description = str(a, "description");
+                 r.content = str(a, "content");
+                 r.global = scope == "global";
+                 return manage_skill(env.workspace, home_dir(), r);
+             },
+             [](const json::Value& r) {
+                 if (r.contains("error")) return "error: " + r.get("error").as_string();
+                 return r.get("action").as_string() + " " + r.get("scope").as_string() + " skill " + r.get("name").as_string();
+             },
+             // It changes what later conversations are told, like a file write: it asks first unless approval is auto.
+             [](const json::Value& a) {
+                 const std::string scope = to_lower(trim(str(a, "scope", "workspace")));
+                 return to_lower(str(a, "action")) + " " + (scope == "global" ? "global" : "workspace") + " skill " + str(a, "name");
+             }});
 
     reg.add({"shell_exec",
              "Run a shell command (sh -c) in the workspace: builds (cmake, ninja, ndk-build, gradle), git, scripts. "

@@ -103,6 +103,8 @@ public:
     const ProjectContext& project_context() const;
     // The skills listed in the system prompt (<workspace>/.sledge/skills, ~/.sledge/skills and installed packages).
     const std::vector<tools::Skill>& skills() const;
+    // The lessons.md files of the workspace and ~/.sledge, as they went into the system prompt.
+    const tools::LessonsContext& lessons() const;
     // Tool calls without a result that the last resume() closed with an "[interrupted ...]" result.
     int repaired_tool_calls() const { return repaired_tool_calls_; }
 
@@ -142,6 +144,8 @@ public:
 
 private:
     void ensure_system_prompt();
+    // Rebuilds the system prompt of the running conversation after the agent changed its own lessons or skills.
+    void refresh_system_prompt();
     void compact();
     // Model-facing text for a tool result, trimmed to the configured budget.
     std::string tool_message(const tools::ToolResult& result) const;
@@ -163,6 +167,7 @@ private:
     mutable std::string device_line_;
     mutable std::optional<ProjectContext> context_;
     mutable std::optional<std::vector<tools::Skill>> skills_;
+    mutable std::optional<tools::LessonsContext> lessons_;
     int repaired_tool_calls_ = 0;
 
     std::string sessions_dir_;

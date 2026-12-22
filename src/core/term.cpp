@@ -1,8 +1,10 @@
 #include "core/term.hpp"
 
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 
+#include <termios.h>
 #include <unistd.h>
 
 #include "core/util.hpp"
@@ -33,6 +35,46 @@ void init(bool force_off) {
 bool color() { return g_color; }
 bool stdout_is_tty() { return ::isatty(STDOUT_FILENO) != 0; }
 bool stdin_is_tty() { return ::isatty(STDIN_FILENO) != 0; }
+
+std::optional<std::string> read_line(int fd, bool* interrupted) {
+    std::string line;
+    char c;
+    while (true) {
+        const ssize_t n = ::read(fd, &c, 1);
+        if (n == 1) {
+            if (c == '\n') return line;
+            line.push_back(c);
+            continue;
+        }
+        if (n == 0) {
+            if (line.empty()) return std::nullopt;
+            return line;
+        }
+        if (errno == EINTR) {
+            if (interrupted) *interrupted = true;
+            return std::nullopt;
+        }
+        return std::nullopt;
+    }
+}
+
+std::optional<std::string> read_line_hidden(int fd, bool* interrupted) {
+    termios saved{};
+    const bool tty = ::isatty(fd) && ::tcgetattr(fd, &saved) == 0;
+    if (tty) {
+        termios quiet = saved;
+        quiet.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+        ::tcsetattr(fd, TCSAFLUSH, &quiet);
+    }
+    std::optional<std::string> line = read_line(fd, interrupted);
+    if (tty) {
+        ::tcsetattr(fd, TCSAFLUSH, &saved);
+        // The Enter key was not echoed either: end the prompt's line.
+        const ssize_t ignored = ::write(STDOUT_FILENO, "\n", 1);
+        static_cast<void>(ignored);
+    }
+    return line;
+}
 
 std::string bold(std::string_view s) { return wrap("\033[1m", s); }
 std::string dim(std::string_view s) { return wrap("\033[2m", s); }

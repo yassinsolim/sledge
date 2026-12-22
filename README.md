@@ -9,8 +9,9 @@ Sledge is developed on an AYN Thor Max (Snapdragon 8 Gen 2, Adreno 740, Android 
 - **One binary.** About 1.6 MB for arm64, stripped, with libc++ linked in. OpenCL and Vulkan are loaded with `dlopen` at runtime, so building needs no vendor libraries.
 - **No dependencies.** Its own JSON parser and HTTP/1.1 client and server on POSIX sockets. HTTPS requests go through the system `curl`, so the binary carries no TLS stack or CA bundle.
 - **Real measurements.** Frame times from `gfxinfo` or SurfaceFlinger with exact p50/p90/p95/p99, jank against both the 60 Hz and 120 Hz budgets, thermal zones with throttling detection, Perfetto traces set up for games, and logcat with crashes, ANRs and Vulkan/GLES errors pulled out.
-- **Any model.** A local OpenAI-compatible server such as [Fenrir](https://github.com/yassinsolim/fenrir) or `llama-server`, or Claude, GPT, Gemini and OpenRouter. Native `tool_calls`, Qwen-style `<tool_call>` XML and Muse Glimmer's `<atem:function_calls>` blocks all work, and the model's thinking (`reasoning_content` or `<think>`) is shown apart from its answer.
+- **Any model, any provider.** A local OpenAI-compatible server such as [Fenrir](https://github.com/yassinsolim/fenrir), `llama-server` or Ollama, or 15 hosted providers: GitHub Copilot (signed in with a code in the browser), Claude, GPT, Gemini, OpenRouter, Grok, DeepSeek, Groq, Mistral, Together, Fireworks, Cerebras, Kimi, GLM and any endpoint of your own. `sledge login` signs in right on the handheld and `/model provider/model` switches in the middle of a chat. Native `tool_calls`, Qwen-style `<tool_call>` XML and Muse Glimmer's `<atem:function_calls>` blocks all work, and the model's thinking (`reasoning_content` or `<think>`) is shown apart from its answer.
 - **A coding-agent harness.** Conversations are saved as JSONL and can be resumed, `AGENTS.md` and `SLEDGE.md` instructions go into the system prompt, and the agent finds files with `glob_files`, reads them by line range, edits them, checks `git_status` and `git_diff`, and keeps a `todo_list` checklist that you watch live in the terminal and on the dashboard.
+- **It learns.** The agent saves what it verified (a device quirk, a build step that works) as lessons that every later conversation starts with, turns procedures it worked out into skills, and knows it already runs on the device, so it never tries to reach it with `adb`.
 - **Branches, extensions and packages.** `/branch` forks a conversation at any turn and `/tree` draws the family of branches, executable extensions add your own tools and `pre_tool` / `post_tool` hooks written in any language, and `sledge pkg install` brings skills, prompt templates and extensions from a directory or a git repository. `sledge rpc` serves the same agent over standard input and output, one JSON document per line, for editors and scripts.
 - **Dual-screen dashboard.** `sledge serve` puts live thermals, clocks, FPS percentiles and the chat on the Thor's 3.92" bottom screen while the game runs on the 6" top screen.
 
@@ -24,6 +25,7 @@ Sledge is developed on an AYN Thor Max (Snapdragon 8 Gen 2, Adreno 740, Android 
 - [Extensions and packages](#extensions-and-packages)
 - [Headless mode](#headless-mode)
 - [Models](#models)
+- [Providers and sign-in](#providers-and-sign-in)
 - [Dual-screen workflow on the AYN Thor](#dual-screen-workflow-on-the-ayn-thor)
 - [Configuration](#configuration)
 - [Safety](#safety)
@@ -123,6 +125,8 @@ The script installs `clang`, `cmake`, `ninja` and `curl`, builds Sledge with Ter
 
 On its own, Termux runs as an ordinary app. Android hides most thermal and clock nodes, `dumpsys` and `perfetto` from apps, so most device tools need Shizuku.
 
+Local development works out of the box: inside Termux, `shell_exec` runs commands with `$PREFIX/bin/sh`, so `git`, `clang`, `cmake`, `ninja`, `python`, `cargo`, `npm` and everything else `pkg install` brings are on its `PATH`. Outside Termux (`adb shell`, a root shell) it uses `/system/bin/sh`, and `/bin/sh` on a computer. The agent is told where it runs: on the device, in Termux or in an adb shell, it knows no computer is attached and never reaches for `adb`; with `--privilege adb` from a computer it is told the opposite.
+
 ### Termux with Shizuku
 
 [Shizuku](https://shizuku.rikka.app/) runs a shell-user service that you can start on the device with wireless debugging, with no root and no computer. Its `rish` command gives Termux the same access as `adb shell`. Once `rish` is on Termux's `PATH`, Sledge uses it automatically. Setup takes a few minutes: [docs/shizuku-setup.md](docs/shizuku-setup.md).
@@ -159,6 +163,10 @@ sledge tool <name> ['{"json":"args"}']
 sledge pkg list [--json]
 sledge pkg install <dir-or-git-url> [--name NAME] [--force]
 sledge pkg remove <name>
+sledge login [provider] [--api-url URL] [--model NAME]
+sledge logout [provider]
+sledge providers [--json]
+sledge models [provider] [--json]
 sledge config [show|init|path]
 ```
 
@@ -198,7 +206,13 @@ Global options: `--privilege`, `--profile`, `--provider`, `--api-url`, `--model`
 | `/fps [package] [seconds]` | frame pacing of an app (default: the app on screen, 5 s) |
 | `/thermals [seconds]` | temperatures and throttling |
 | `/logcat [package]` | errors, crashes and graphics problems |
-| `/model [name or profile]` | show or switch the model |
+| `/model [name, profile or provider/model]` | show or switch the model; `/model openrouter/anthropic/claude-sonnet-4.5` switches provider and model in one go |
+| `/models [provider]` | ask the provider which models it offers (`*` marks the one in use) |
+| `/providers` | the 17 built-in providers with their auth status (`oauth`, `api_key`, `env`, `none`) and endpoint |
+| `/login [provider]` | sign in: GitHub Copilot with a code in the browser, or an API key; no name shows a numbered menu |
+| `/logout [provider]` | forget a saved login |
+| `/lessons [workspace\|global\|all]` | the lessons the agent saved |
+| `/reflect [focus]` | ask the agent to review the session and save the lessons and skills worth keeping |
 | `/approve ask\|auto\|deny` | approval for shell commands and file writes |
 | `/tools` | list the agent's tools |
 | `/clear` | start a new conversation (the old one stays saved) |
@@ -215,7 +229,7 @@ sledge tool frame_stats '{"package":"com.example.game","wait_sec":10}'
 sledge tool thermal_watch '{"duration_sec":60,"interval_ms":500}'
 ```
 
-The agent's tools are `device_probe`, `frame_stats`, `thermal_watch`, `perfetto_capture`, `logcat_inspect`, `read_file`, `write_file`, `edit_file`, `list_files`, `glob_files`, `grep_files`, `git_status`, `git_diff`, `todo_list`, `shell_exec` and `app_control` (launch with cold-start time, stop, install, uninstall, clear data, package info). `sledge tools` describes each one.
+The agent's tools are `device_probe`, `frame_stats`, `thermal_watch`, `perfetto_capture`, `logcat_inspect`, `read_file`, `write_file`, `edit_file`, `list_files`, `glob_files`, `grep_files`, `git_status`, `git_diff`, `todo_list`, `shell_exec` and `app_control` (launch with cold-start time, stop, install, uninstall, clear data, package info), plus `read_skill` and the self-improvement tools `save_lesson`, `list_lessons` and `manage_skill`. `sledge tools` describes each one.
 
 - **`read_file`** takes `offset` (1-based, negative counts from the end: `-50` is the last 50 lines) and `limit`, and returns `next_offset` to continue where it stopped.
 - **`glob_files`** finds files by pattern, newest first. A pattern without a `/` (`*.cpp`) matches names at any depth; one with a `/` (`src/**/*.glsl`) matches paths below the search directory, where `**` stands for any number of directories. `{a,b}` alternatives work (`*.{cpp,h}`). `.git`, `build*`, `node_modules` and similar directories are skipped.
@@ -267,6 +281,16 @@ Sledge reads `AGENTS.md` and `SLEDGE.md` from the workspace root, and the same n
 `~/.sledge/prompts/<name>.md` and `<workspace>/.sledge/prompts/<name>.md` are prompt templates (optional `description:` frontmatter). `/prompt <name> [args]`, or just `/<name> [args]`, sends the template as your message with `$ARGUMENTS` replaced by the arguments, or the arguments appended when the template has no `$ARGUMENTS`. Both kinds skip Sledge's private config file, links to it included. Packages can bring both (`~/.sledge/packages/<name>/skills/` and `prompts/`); the order is the workspace, then `~/.sledge`, then packages.
 
 A resumed session whose last turn was cut off mid tool call (the process was killed) gets an `[interrupted: ...]` result for every call that has none, so the next request is valid; the tools are not run again.
+
+### Lessons and self-written skills
+
+The agent keeps what it learns. `save_lesson` appends a short entry (the date, the lesson, the evidence for it and, when a rule would have prevented the mistake, a guardrail) to `<workspace>/.sledge/lessons.md` for this project, or to `~/.sledge/lessons.md` for every project on this device. `list_lessons` reads them back. Both files go into the system prompt of every later conversation under a `Lessons` heading, the device's first so the project has the last word, within 8 KiB in total: when there are more, the newest are kept and a note counts the older ones. A saved lesson counts at once, so the conversation that wrote it follows it from its next request on.
+
+A lesson is a short note: at most 600 bytes, 400 for its evidence and 300 for its guardrail. Newlines and runs of spaces are folded into one line, so a field can never start an entry of its own, and the same lesson is never saved twice. The files are plain Markdown (`## 2026-12-22 [workspace]` and `- Lesson:`, `- Evidence:`, `- Guardrail:` lines): edit or delete entries freely, or write a bare list with one lesson per line.
+
+`manage_skill` turns a procedure the agent worked out into a skill: `create`, `update` or `delete` of `<workspace>/.sledge/skills/<name>/SKILL.md` (or `~/.sledge/skills/<name>/SKILL.md` for the whole device), which `read_skill` finds at once. `update` keeps the description or the content the call leaves out, and a skill that comes from an installed [package](#packages) is left alone (create one with the same name to override it). Because it changes what later conversations are told, it asks for approval like a file write.
+
+`/lessons [workspace|global|all]` lists the lessons, and `/reflect [focus]` sends the agent a prompt to review the conversation so far and save only what is reusable and backed by evidence (it may call `list_lessons`, `save_lesson` and `manage_skill`). Lessons and skills are read and written through the same guard as every other file: Sledge's private config and credentials files are never loaded as one, and never written to through one, not even through a symlink or hard link.
 
 ### The checklist
 
@@ -427,7 +451,96 @@ sledge --profile gpt ask "Why does com.example.game stutter after five minutes?"
 SLEDGE_API_URL=https://example.com/v1 SLEDGE_API_KEY=... SLEDGE_MODEL=my-model sledge chat
 ```
 
-The `claude`, `gpt`, `gemini` and `openrouter` profiles come from the config template that `sledge config init` writes; edit their model names there. Providers: `local`, `openai`, `anthropic` (Messages API), `openrouter`, `gemini` (through its OpenAI-compatible endpoint) and `custom`. HTTPS requests run through `curl`, which Termux provides (`pkg install curl`). Plain `adb shell` usually has no `curl`, so use a local model there, or run Sledge on your computer with `--privilege adb`.
+The `copilot`, `claude`, `gpt`, `gemini` and `openrouter` profiles come from the config template that `sledge config init` writes; edit their model names there. `sledge login` is the easier way in: see [Providers and sign-in](#providers-and-sign-in) for all 17 providers (Anthropic uses its Messages API, Gemini its OpenAI-compatible endpoint). HTTPS requests run through `curl`, which Termux provides (`pkg install curl`). Plain `adb shell` usually has no `curl`, so use a local model there, or run Sledge on your computer with `--privilege adb`.
+
+## Providers and sign-in
+
+Sledge has 17 built-in providers, and `sledge providers` lists them with how each one is signed in and where requests go. Any name or alias works wherever a provider is expected (`--provider`, `SLEDGE_PROVIDER`, `login`, `/model`).
+
+| Provider | Also called | Sign-in | Endpoint |
+| --- | --- | --- | --- |
+| `local` | `fenrir`, `llama`, `llama-server`, `llamacpp`, `llama.cpp` | none | `http://127.0.0.1:8080/v1/chat/completions` |
+| `ollama` | | none | `http://127.0.0.1:11434/v1/chat/completions` |
+| `github-copilot` | `copilot`, `github` | code in the browser, or `GITHUB_COPILOT_TOKEN` | `<endpoints.api>/chat/completions` (`https://api.githubcopilot.com` unless the account says otherwise) |
+| `anthropic` | `claude` | `ANTHROPIC_API_KEY` | `https://api.anthropic.com/v1/messages` |
+| `openai` | `gpt`, `chatgpt` | `OPENAI_API_KEY` | `https://api.openai.com/v1/chat/completions` |
+| `gemini` | `google` | `GEMINI_API_KEY` | `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions` |
+| `openrouter` | | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1/chat/completions` |
+| `xai` | `grok` | `XAI_API_KEY` | `https://api.x.ai/v1/chat/completions` |
+| `deepseek` | | `DEEPSEEK_API_KEY` | `https://api.deepseek.com/v1/chat/completions` |
+| `groq` | | `GROQ_API_KEY` | `https://api.groq.com/openai/v1/chat/completions` |
+| `mistral` | | `MISTRAL_API_KEY` | `https://api.mistral.ai/v1/chat/completions` |
+| `together` | | `TOGETHER_API_KEY` | `https://api.together.xyz/v1/chat/completions` |
+| `fireworks` | | `FIREWORKS_API_KEY` | `https://api.fireworks.ai/inference/v1/chat/completions` |
+| `cerebras` | | `CEREBRAS_API_KEY` | `https://api.cerebras.ai/v1/chat/completions` |
+| `moonshot` | `kimi` | `MOONSHOT_API_KEY` | `https://api.moonshot.ai/v1/chat/completions` |
+| `zai` | `zhipu`, `glm` | `ZAI_API_KEY` | `https://api.z.ai/api/paas/v4/chat/completions` |
+| `custom` | | the key you give it, if any | the base URL you give it |
+
+The hosted ones are reached through `curl` (`pkg install curl` in Termux). Tool calls are native everywhere except `local` and `ollama`, which default to the XML protocol.
+
+### Signing in
+
+```sh
+sledge login                   # a numbered menu of the providers; [logged in] marks the ones with a saved login
+sledge login github-copilot    # GitHub Copilot: approve a code in the browser
+sledge login openai            # an API key typed without echo, then an optional default model
+sledge login custom --api-url https://llm.example.com/v1 --model my-model
+sledge logout openai           # forget a login
+sledge providers               # what is signed in, and where requests go (--json for scripts)
+sledge models openai           # ask the provider which models it offers (--json for scripts)
+```
+
+`/login`, `/logout`, `/providers` and `/models` do the same inside `sledge chat`, and `/login` offers to switch to the provider it just signed in to. Everything works from a phone or handheld with no computer: the browser step only needs any browser, on any device.
+
+**GitHub Copilot** uses GitHub's OAuth device flow (RFC 8628). Sledge asks GitHub for a code, prints where to enter it, and waits:
+
+```text
+Open https://github.com/login/device and enter code: ABCD-1234
+Waiting for you to approve it in the browser (Ctrl+C cancels)...
+Signed in to GitHub Copilot  (saved to ~/.config/sledge/auth.json)
+```
+
+It polls at the interval GitHub names (slowing down by 5 seconds when GitHub says so) until you approve, the code expires, access is denied, or you press Ctrl+C, then exchanges the GitHub token for a Copilot token at once, so a missing Copilot plan shows up while you are signing in. The Copilot token lasts about half an hour: Sledge renews it by itself when it is missing or within 120 seconds of expiring (and once more if Copilot answers a request with 401), and writes the new one back to the file. Requests go to the host the exchange names, with the headers Copilot requires (`Editor-Version`, `Editor-Plugin-Version`, `Copilot-Integration-Id` and `Openai-Intent`). `GITHUB_COPILOT_TOKEN` can hold a GitHub token instead; it is exchanged on its own and never saved.
+
+**API-key providers** ask for the key with the terminal's echo turned off, then for a default model (Enter keeps the built-in one, or the one saved earlier; `--model` answers it up front). `custom` also asks for the base URL (or takes `--api-url`), which is completed to `/v1/chat/completions` like any other endpoint, and accepts an empty key for a server without one. The local providers need no sign-in: start their server and use `--provider local` or `--provider ollama`. Ollama needs a model name, and `sledge models ollama` lists the ones you have pulled.
+
+### Where it is kept
+
+Logins are saved in `~/.config/sledge/auth.json` (`$XDG_CONFIG_HOME/sledge/auth.json`, or the path in `$SLEDGE_AUTH`), one entry per provider. The directory is created with mode 700 and the file with mode 600, and every change is written to a temporary file and renamed over the old one, so a crash never leaves half a file. A file that is not a JSON object is reported and never overwritten, and entries or fields this version does not know are kept.
+
+```json
+{
+  "github-copilot": {
+    "type": "oauth_copilot",
+    "github_token": "ghu_...",
+    "copilot_token": "tid=...",
+    "copilot_expires_at": 1766400000,
+    "api_base": "https://api.githubcopilot.com",
+    "default_model": "gpt-4.1"
+  },
+  "openai": { "type": "api_key", "api_key": "sk-...", "default_model": "gpt-5" },
+  "custom": { "type": "api_key", "api_key": "...", "api_url": "https://llm.example.com/v1" }
+}
+```
+
+`api_url` and `default_model` are optional. A request takes its key from the first of these that exists: the key given explicitly (`api_key` in the config file or a profile, or `SLEDGE_API_KEY`), the provider's environment variable from the table, then the login saved here. The saved `default_model` is used when no model is named (`--model`, `SLEDGE_MODEL` and the config file win), and a saved `api_url` is the endpoint when none is given. `sledge providers` shows `oauth` or `api_key` for a saved login, `env` when the variable is set (it wins over the file), and `none`.
+
+Like the config file, `auth.json` is invisible to the agent: `read_file`, `grep_files`, `write_file`, `edit_file`, `git_diff`, the project context (`AGENTS.md`), skills, prompt templates, lessons, extensions, packages and sessions all refuse it, also through a symbolic or hard link.
+
+### Switching models
+
+`/model <provider>/<model>` switches both at once, as `--model` does for a single run:
+
+```text
+> /model openrouter/anthropic/claude-sonnet-4.5
+provider openrouter, model anthropic/claude-sonnet-4.5, https://openrouter.ai/api/v1/chat/completions (tools: native, reasoning: model default)
+> /model ollama/llama3.2
+> /model copilot            # a provider alone takes its saved or default model
+> /model gpt-5.1            # a model alone stays with the current provider
+```
+
+A profile name wins; otherwise the text before the first `/` counts as a provider only when it is a provider name or alias, so `Qwen/Qwen2.5-Coder-32B-Instruct` stays a model id of the current provider, and an OpenRouter or Together model such as `anthropic/claude-sonnet-4.5` needs the provider in front (`openrouter/anthropic/claude-sonnet-4.5`). Switching providers starts from the new provider's own endpoint, key, tool mode and model, and never carries the previous provider's key or headers along. A provider without credentials is flagged right away (`no credentials for openrouter: /login openrouter, or set OPENROUTER_API_KEY`), and `/models` shows what the active provider offers, straight from its `/models` endpoint.
 
 ## Dual-screen workflow on the AYN Thor
 
@@ -456,9 +569,11 @@ Settings are applied in this order, later ones winning: the config file, the sel
 
 | Environment variable | Meaning |
 | --- | --- |
-| `SLEDGE_PROVIDER` | `local`, `openai`, `anthropic`, `openrouter`, `gemini` or `custom` |
+| `SLEDGE_PROVIDER` | any provider or alias from [Providers and sign-in](#providers-and-sign-in) (`local`, `ollama`, `github-copilot`, `anthropic`, `openai`, `gemini`, `openrouter`, `xai`, `deepseek`, `groq`, `mistral`, `together`, `fireworks`, `cerebras`, `moonshot`, `zai`, `custom`) |
 | `SLEDGE_API_URL` | chat endpoint; a base URL such as `http://127.0.0.1:8080` is completed |
-| `SLEDGE_API_KEY` | API key (otherwise `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY` or `GEMINI_API_KEY`, by provider) |
+| `SLEDGE_API_KEY` | API key (otherwise the provider's own variable, such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GROQ_API_KEY`, then the login saved by `sledge login`) |
+| `GITHUB_COPILOT_TOKEN` | a GitHub token for the `github-copilot` provider, exchanged for Copilot tokens (instead of `sledge login github-copilot`) |
+| `SLEDGE_AUTH` | credentials file written by `sledge login` (default `~/.config/sledge/auth.json`) |
 | `SLEDGE_MODEL` | model name |
 | `SLEDGE_TOOL_MODE` | `xml`, `native` or `auto` (xml for local servers, native for hosted APIs) |
 | `SLEDGE_REASONING_EFFORT` | `low`, `medium`, `high` or `xhigh`, sent as `reasoning_effort` |
@@ -468,6 +583,7 @@ Settings are applied in this order, later ones winning: the config file, the sel
 | `SLEDGE_APPROVAL` | `ask`, `auto` or `deny` |
 | `SLEDGE_ADB_SERIAL` | device for `--privilege adb` |
 | `SLEDGE_CONFIG` | config file path |
+| `XDG_CONFIG_HOME` | where `config.json` and `auth.json` live: `$XDG_CONFIG_HOME/sledge/` (default `~/.config/sledge/`) |
 | `XDG_DATA_HOME` | where sessions are saved: `$XDG_DATA_HOME/sledge/sessions` (default `~/.sledge/sessions`) |
 | `NO_COLOR` | disable colored output |
 
@@ -478,8 +594,8 @@ API keys belong in the environment: set `api_key_env` to the variable's name rat
 - **Approvals.** In the default `ask` mode, Sledge asks before running shell commands, writing or editing files, and installing, uninstalling or clearing apps. Measurements, file reads and app launches run without asking. `--approval auto` (or `-y`) runs everything, and `deny` refuses those calls and tells the model so.
 - **Workspace.** File writes stay inside the workspace (the current directory, or `--workspace`) unless you pass `--unrestricted`. Reads may go anywhere, since the agent needs `/proc` and `/sys`.
 - **Dashboard.** The server binds to `127.0.0.1` and requires a random token. The printed URL carries it in the fragment (`#token=...`), which browsers do not send to the server; the page moves it into session storage and clears it from the address bar. The server also checks the `Host` header to block DNS rebinding. Binding to any other address always requires the token, even with `--no-token`.
-- **Keys.** Keep API keys in environment variables and point to them with `api_key_env` in the config file, as the template's profiles do. An inline `api_key` works too: `config init` creates the file with mode 600 and `config show` redacts keys. Either way, the agent's file tools (`read_file`, `grep_files`, `write_file`, `edit_file`) refuse to read, search or change Sledge's config file, including through symlinks and hard links, so a prompt injected through a log line or a source file cannot make the model print a stored key.
-- **Extensions and packages.** An extension is a program that runs with your privileges, so a tool of one asks for approval unless its manifest says it only reads, `deny` refuses it, and `sledge rpc` does not run it without `--yes`. A program must stay inside its extension directory, packages are copied without symbolic links, and Sledge's config file with the API keys is never loaded or copied as a manifest, executable, skill, prompt, package or session file (it is not listed, resumed or branched from), also through a symlink or hard link. Read a package before you install it.
+- **Keys.** Keep API keys in environment variables and point to them with `api_key_env` in the config file, as the template's profiles do. An inline `api_key` works too: `config init` creates the file with mode 600 and `config show` redacts keys. `sledge login` keeps keys and tokens in `~/.config/sledge/auth.json` (mode 600, in a mode 700 directory), and GitHub Copilot's tokens are renewed there. Either way, the agent's file tools (`read_file`, `grep_files`, `write_file`, `edit_file`) refuse to read, search or change Sledge's config file and `auth.json`, including through symlinks and hard links, so a prompt injected through a log line or a source file cannot make the model print a stored key.
+- **Extensions and packages.** An extension is a program that runs with your privileges, so a tool of one asks for approval unless its manifest says it only reads, `deny` refuses it, and `sledge rpc` does not run it without `--yes`. A program must stay inside its extension directory, packages are copied without symbolic links, and Sledge's config file and credentials file (`auth.json`) are never loaded or copied as a manifest, executable, skill, prompt, lesson, package or session file (they are not listed, resumed or branched from), also through a symlink or hard link. Read a package before you install it.
 
 ## Tests
 
@@ -492,6 +608,7 @@ scripts/deploy-adb.sh --build --tests       # the same tests on the device
 - `test_parsers`: gfxinfo framestats and SurfaceFlinger latency parsing with percentile and jank math, thermal zones and throttling detection, logcat crash, ANR and graphics error extraction, OpenAI and Anthropic request building, Qwen XML and OpenAI JSON tool-call parsing, config handling and the workspace tools.
 - `test_net`: HTTP client and server, chunked encoding, Server-Sent Events, cancellation and timeouts, subprocesses, and the agent loop end to end against a scripted model server.
 - `test_omp_features`: Muse Glimmer `<atem:function_calls>` parsing (scalars, multi-line strings, JSON arrays and objects, XML entities, damaged and split calls), `reasoning_effort` in config and requests, session JSONL save, load, undo, listing and lookup, `AGENTS.md` discovery and the 16 KiB cap, skills and prompt templates, interrupted tool-call repair on resume, the private-config guard for context files, skills, prompts and `git_diff`, `glob_files`, `read_file` ranges, `git_status` and `git_diff` in a real repository, `todo_list` state transitions, `/compact` and `/undo` on a resumed conversation, session branches (`fork_session`, `/branch` and `/tree` through the agent, the CLI and a live conversation, resuming parent and branch separately), executable extensions (discovery precedence, manifest errors, the stdin and stdout protocol, approvals, timeouts, a `pre_tool` hook blocking a call), packages (install from a directory and a git repository, limits, discovery of skills, prompts and extensions, `pkg list` and `pkg remove`), the private-config guard for extensions and packages, the JSON-RPC server (streamed events, every method, error responses, exit codes, oversized lines), and the agent loop against a scripted model that streams `reasoning_content` and writes Muse-style calls. The tests that drive the CLI run the built `sledge` binary and skip themselves when it is not next to them.
+- `test_omp_features` also covers provider logins and what the agent keeps for itself: the 17-provider catalog with aliases, endpoints and key variables, `/model <provider>/<model>` parsing and switching, `auth.json` round trips (mode 600 in a mode 700 directory, atomic writes, unknown fields kept, unreadable files never overwritten), key resolution (explicit key, environment, saved login), hidden key input on a pseudo-terminal, GitHub Copilot's RFC 8628 device flow against a mock GitHub (`authorization_pending`, `slow_down`, `access_denied`, `expired_token`, Ctrl+C, the token exchange, renewal before expiry and after a 401, the required Copilot headers), model listing for every provider, the private-file guard for `auth.json` in the file tools, `git_diff`, project context, skills, prompts, extensions, packages, sessions and lessons, `sledge login`, `logout`, `providers` and `models` through the built binary, lessons, `manage_skill`, `/reflect`, the on-device system prompt, and the Termux `$PREFIX/bin/sh` shell.
 
 ## Project layout
 
@@ -499,8 +616,9 @@ scripts/deploy-adb.sh --build --tests       # the same tests on the device
 src/core/      JSON, HTTP/1.1 client and server, SSE, subprocesses, DeviceShell, terminal output
 src/tools/     device_probe, gpu_info, frame_stats, thermal_watch, perfetto_capture,
                logcat_inspect, workspace (files, glob, git, shell, apps), todo, skills, registry (tool schemas),
-               extensions (executable tools and hooks), packages (pkg install, list, remove)
-src/agent/     config, llm_client, tool_calls, prompts (system prompt, AGENTS.md), session (JSONL, branches), agent_loop
+               extensions (executable tools and hooks), packages (pkg install, list, remove), learn (lessons, manage_skill)
+src/agent/     config (settings, the provider catalog), auth (auth.json, GitHub Copilot sign-in), llm_client, tool_calls,
+               prompts (system prompt, AGENTS.md, lessons), session (JSONL, branches), agent_loop
 src/server/    web_ui (HTTP routes), web_assets (the embedded page) and rpc (headless JSON-RPC)
 src/main.cpp   command line
 tests/         unit and integration tests with a small built-in test harness

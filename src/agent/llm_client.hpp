@@ -1,5 +1,6 @@
-// Chat client for OpenAI-compatible servers (Fenrir, llama-server, OpenAI,
-// OpenRouter, Gemini) and the Anthropic Messages API, with SSE streaming.
+// Chat client for OpenAI-compatible servers (Fenrir, llama-server, Ollama, OpenAI, OpenRouter, Gemini, GitHub Copilot,
+// xAI, DeepSeek, Groq, Mistral, Together, Fireworks, Cerebras, Moonshot, Z.AI, any custom endpoint) and the Anthropic
+// Messages API, with SSE streaming.
 #pragma once
 
 #include <atomic>
@@ -99,11 +100,39 @@ private:
     json::Value build_anthropic(const std::vector<Message>& messages, const json::Value& tools, bool stream) const;
     ChatResult chat_once(const std::string& body, const StreamSink* sink, const std::atomic<bool>* cancel,
                          bool* streamed_output) const;
+    // The request itself, with the settings this client was built from taken as final (credentials resolved).
+    ChatResult send(const std::vector<Message>& messages, const json::Value& tools, const StreamSink* sink,
+                    const std::atomic<bool>* cancel) const;
 
     LlmSettings s_;
 };
 
 // Extracts a readable message from an API error body.
 std::string api_error_message(int status, std::string_view body);
+
+// ---- listing models ---------------------------------------------------------------------------------------------
+
+struct ModelInfo {
+    std::string id;    // what to pass as the model name
+    std::string name;  // a display name, when the provider gives one that differs from the id
+};
+
+struct ModelList {
+    bool ok = false;
+    std::string error;
+    std::string url;  // the /models endpoint that was asked
+    std::vector<ModelInfo> models;  // sorted by id
+};
+
+// The /models endpoint that belongs to a chat endpoint: ".../v1/chat/completions" -> ".../v1/models",
+// ".../v1/messages" -> ".../v1/models"; any other path falls back to <origin>/v1/models.
+std::string models_url(const std::string& chat_url);
+// The models in a /models answer: OpenAI's {"data": [...]}, Ollama and Fenrir's {"models": [...]}, Together's bare
+// array. Gemini's "models/" prefix is dropped, and GitHub Copilot's list is cut to the chat models its model picker
+// offers. Sorted by id, without duplicates.
+std::vector<ModelInfo> parse_model_list(const json::Value& body, std::string_view provider);
+// GET <base>/models with the provider's credentials (renewing a Copilot token first): github-copilot, openai,
+// openrouter, xai, deepseek, groq, mistral, together, local, ollama and the rest.
+ModelList fetch_provider_models(const LlmSettings& settings, const std::atomic<bool>* cancel = nullptr);
 
 }  // namespace sledge::agent

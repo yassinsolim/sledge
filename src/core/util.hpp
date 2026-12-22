@@ -1,6 +1,7 @@
 // Small string, filesystem and time helpers shared across Sledge.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -84,5 +85,7 @@ std::string timestamp_for_filename();
 // Local time through strftime, e.g. local_time_string(ms, "%Y-%m-%d %H:%M").
 std::string local_time_string(int64_t wall_ms_value, const char* format) __attribute__((format(strftime, 2, 0)));
 void sleep_ms(int64_t ms);
+// Sleeps `ms` in short slices; false when `cancel` (may be null) became true before the time was up.
+bool sleep_cancellable(int64_t ms, const std::atomic<bool>* cancel);
 
 }  // namespace sledge

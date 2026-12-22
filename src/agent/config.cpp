@@ -3,43 +3,65 @@
 #include <algorithm>
 #include <filesystem>
 
+#include "agent/auth.hpp"
 #include "core/util.hpp"
 
 namespace sledge {
 
 namespace {
 
-struct ProviderDefaults {
-    const char* name;
-    const char* url;
-    const char* key_env;
-};
+// The Copilot endpoint is only the fallback: the token exchange names the host for the account.
+constexpr const char* kCopilotChatUrl = "https://api.githubcopilot.com/chat/completions";
 
-constexpr ProviderDefaults kProviders[] = {
-    {"local", "http://127.0.0.1:8080/v1/chat/completions", ""},
-    {"openai", "https://api.openai.com/v1/chat/completions", "OPENAI_API_KEY"},
-    {"anthropic", "https://api.anthropic.com/v1/messages", "ANTHROPIC_API_KEY"},
-    {"openrouter", "https://openrouter.ai/api/v1/chat/completions", "OPENROUTER_API_KEY"},
-    {"gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "GEMINI_API_KEY"},
-    {"custom", "", ""},
-};
-
-const ProviderDefaults* provider_defaults(std::string_view name) {
-    for (const ProviderDefaults& p : kProviders) {
-        if (name == p.name) return &p;
-    }
-    return nullptr;
-}
-
-std::string canonical_provider(std::string_view name) {
-    const std::string n = to_lower(trim(name));
-    if (n == "fenrir" || n == "llama" || n == "llama-server" || n == "llamacpp" || n == "llama.cpp" || n == "ollama") {
-        return "local";
-    }
-    if (n == "claude") return "anthropic";
-    if (n == "gpt" || n == "chatgpt") return "openai";
-    if (n == "google") return "gemini";
-    return n;
+std::vector<ProviderInfo> build_catalog() {
+    std::vector<ProviderInfo> c;
+    const auto add = [&](const char* name, const char* display, std::vector<std::string> aliases, const char* url,
+                         const char* key_env, const char* model, AuthKind auth, bool local_server = false) {
+        ProviderInfo p;
+        p.name = name;
+        p.display = display;
+        p.aliases = std::move(aliases);
+        p.url = url;
+        p.key_env = key_env;
+        p.default_model = model;
+        p.auth = auth;
+        p.local_server = local_server;
+        c.push_back(std::move(p));
+    };
+    add("local", "Local server (Fenrir, llama.cpp)", {"fenrir", "llama", "llama-server", "llamacpp", "llama.cpp"},
+        "http://127.0.0.1:8080/v1/chat/completions", "", "", AuthKind::None, true);
+    add("ollama", "Ollama", {}, "http://127.0.0.1:11434/v1/chat/completions", "", "", AuthKind::None, true);
+    add("github-copilot", "GitHub Copilot", {"copilot", "github"}, kCopilotChatUrl, "GITHUB_COPILOT_TOKEN", "gpt-4.1",
+        AuthKind::OAuthCopilot);
+    add("anthropic", "Anthropic (Claude)", {"claude"}, "https://api.anthropic.com/v1/messages", "ANTHROPIC_API_KEY",
+        "claude-sonnet-4-5", AuthKind::ApiKey);
+    add("openai", "OpenAI", {"gpt", "chatgpt"}, "https://api.openai.com/v1/chat/completions", "OPENAI_API_KEY",
+        "gpt-5-mini", AuthKind::ApiKey);
+    add("gemini", "Google Gemini", {"google"},
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "GEMINI_API_KEY",
+        "gemini-2.5-flash", AuthKind::ApiKey);
+    add("openrouter", "OpenRouter", {}, "https://openrouter.ai/api/v1/chat/completions", "OPENROUTER_API_KEY",
+        "anthropic/claude-sonnet-4.5", AuthKind::ApiKey);
+    add("xai", "xAI (Grok)", {"grok"}, "https://api.x.ai/v1/chat/completions", "XAI_API_KEY", "grok-4",
+        AuthKind::ApiKey);
+    add("deepseek", "DeepSeek", {}, "https://api.deepseek.com/v1/chat/completions", "DEEPSEEK_API_KEY",
+        "deepseek-chat", AuthKind::ApiKey);
+    add("groq", "Groq", {}, "https://api.groq.com/openai/v1/chat/completions", "GROQ_API_KEY",
+        "llama-3.3-70b-versatile", AuthKind::ApiKey);
+    add("mistral", "Mistral", {}, "https://api.mistral.ai/v1/chat/completions", "MISTRAL_API_KEY",
+        "mistral-large-latest", AuthKind::ApiKey);
+    add("together", "Together AI", {}, "https://api.together.xyz/v1/chat/completions", "TOGETHER_API_KEY",
+        "meta-llama/Llama-3.3-70B-Instruct-Turbo", AuthKind::ApiKey);
+    add("fireworks", "Fireworks AI", {}, "https://api.fireworks.ai/inference/v1/chat/completions",
+        "FIREWORKS_API_KEY", "accounts/fireworks/models/llama-v3p3-70b-instruct", AuthKind::ApiKey);
+    add("cerebras", "Cerebras", {}, "https://api.cerebras.ai/v1/chat/completions", "CEREBRAS_API_KEY",
+        "gpt-oss-120b", AuthKind::ApiKey);
+    add("moonshot", "Moonshot (Kimi)", {"kimi"}, "https://api.moonshot.ai/v1/chat/completions", "MOONSHOT_API_KEY",
+        "kimi-k2-0905-preview", AuthKind::ApiKey);
+    add("zai", "Z.AI (GLM)", {"zhipu", "glm"}, "https://api.z.ai/api/paas/v4/chat/completions", "ZAI_API_KEY",
+        "glm-4.6", AuthKind::ApiKey);
+    add("custom", "Custom endpoint", {}, "", "", "", AuthKind::ApiKey);
+    return c;
 }
 
 void apply_llm_object(LlmSettings& llm, const json::Value& o) {
@@ -64,7 +86,8 @@ void apply_llm_object(LlmSettings& llm, const json::Value& o) {
 }
 
 // Switching providers through env/flags drops endpoint details that belonged
-// to the previous provider.
+// to the previous provider. That includes its custom headers: they can carry credentials, which must not be sent to
+// another provider's host.
 void set_provider(LlmSettings& llm, std::string_view provider) {
     const std::string p = canonical_provider(provider);
     if (p == llm.provider) return;
@@ -76,6 +99,7 @@ void set_provider(LlmSettings& llm, std::string_view provider) {
     llm.tool_mode.clear();
     llm.temperature.reset();
     llm.reasoning_effort.clear();
+    llm.extra_headers.clear();
 }
 
 void apply_overrides(LlmSettings& llm, const std::string& provider, const std::string& url, const std::string& key,
@@ -95,6 +119,30 @@ std::string bad_effort_message(const std::string& value) {
 
 }  // namespace
 
+const std::vector<ProviderInfo>& provider_catalog() {
+    static const std::vector<ProviderInfo> catalog = build_catalog();
+    return catalog;
+}
+
+const ProviderInfo* find_provider(std::string_view name_or_alias) {
+    const std::string n = to_lower(trim(name_or_alias));
+    if (n.empty()) return nullptr;
+    for (const ProviderInfo& p : provider_catalog()) {
+        if (n == p.name || std::find(p.aliases.begin(), p.aliases.end(), n) != p.aliases.end()) return &p;
+    }
+    return nullptr;
+}
+
+std::string canonical_provider(std::string_view name) {
+    if (const ProviderInfo* p = find_provider(name)) return p->name;
+    return to_lower(trim(name));
+}
+
+bool LlmSettings::local_server() const {
+    const ProviderInfo* p = find_provider(provider);
+    return p && p->local_server;
+}
+
 std::string default_config_path() {
     std::string p = env("SLEDGE_CONFIG");
     if (!p.empty()) return p;
@@ -105,15 +153,46 @@ std::string default_config_path() {
 
 std::string infer_provider(std::string_view url) {
     const std::string u = to_lower(url);
-    if (contains(u, "anthropic.com")) return "anthropic";
-    if (contains(u, "openrouter.ai")) return "openrouter";
-    if (contains(u, "api.openai.com")) return "openai";
-    if (contains(u, "generativelanguage.googleapis.com")) return "gemini";
+    // Hosted providers by their host name, most specific first.
+    static const std::pair<const char*, const char*> kHosts[] = {
+        {"githubcopilot.com", "github-copilot"},
+        {"anthropic.com", "anthropic"},
+        {"openrouter.ai", "openrouter"},
+        {"api.openai.com", "openai"},
+        {"generativelanguage.googleapis.com", "gemini"},
+        {"api.x.ai", "xai"},
+        {"deepseek.com", "deepseek"},
+        {"groq.com", "groq"},
+        {"mistral.ai", "mistral"},
+        {"together.xyz", "together"},
+        {"fireworks.ai", "fireworks"},
+        {"cerebras.ai", "cerebras"},
+        {"moonshot.ai", "moonshot"},
+        {"moonshot.cn", "moonshot"},
+        {"api.z.ai", "zai"},
+        {"bigmodel.cn", "zai"},
+    };
+    for (const auto& [host, provider] : kHosts) {
+        if (contains(u, host)) return provider;
+    }
     if (contains(u, "127.0.0.1") || contains(u, "localhost") || contains(u, "[::1]") || u.rfind("http://", 0) == 0) {
-        return "local";
+        // Ollama's own port.
+        return contains(u, ":11434") ? "ollama" : "local";
     }
     return "custom";
 }
+
+namespace {
+
+// "/v1", "/v4", "/api/v1": a path that ends in a version segment is a base URL.
+bool ends_with_version_segment(std::string_view path) {
+    const size_t slash = path.find_last_of('/');
+    const std::string_view last = slash == std::string_view::npos ? path : path.substr(slash + 1);
+    if (last.size() < 2 || last.front() != 'v') return false;
+    return std::all_of(last.begin() + 1, last.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+
+}  // namespace
 
 std::string normalize_endpoint(std::string_view url, bool anthropic) {
     std::string u(trim(url));
@@ -125,33 +204,39 @@ std::string normalize_endpoint(std::string_view url, bool anthropic) {
     if (!parsed) return u;
     const std::string path = parsed->target;
     if (path == "/" || path.empty()) return u + "/v1" + leaf;
-    for (const char* base : {"/v1", "/api/v1", "/openai", "/v1beta/openai"}) {
+    if (ends_with_version_segment(path)) return u + leaf;
+    for (const char* base : {"/openai", "/v1beta/openai"}) {
         const std::string b(base);
         if (path.size() >= b.size() && path.compare(path.size() - b.size(), b.size(), b) == 0) return u + leaf;
     }
     return u;
 }
 
-void finalize_llm(LlmSettings& llm) {
+void finalize_llm(LlmSettings& llm, const std::string& auth_path) {
     if (llm.provider.empty()) llm.provider = llm.api_url.empty() ? "local" : infer_provider(llm.api_url);
     llm.provider = canonical_provider(llm.provider);
-    const ProviderDefaults* d = provider_defaults(llm.provider);
+    const ProviderInfo* d = find_provider(llm.provider);
     if (!d) {
-        d = provider_defaults("custom");
+        d = find_provider("custom");
         llm.provider = "custom";
     }
-    if (llm.api_url.empty()) llm.api_url = d->url;
+    if (!auth_path.empty()) llm.auth_path = auth_path;
+    // What `sledge login` saved for this provider: the endpoint (custom endpoints live only here) and the model.
+    std::optional<StoredCredential> stored;
+    if (!llm.auth_path.empty() && d->auth != AuthKind::None) stored = load_credential(llm.auth_path, llm.provider);
+    if (llm.api_url.empty()) llm.api_url = stored && !stored->api_url.empty() ? stored->api_url : d->url;
     llm.api_url = normalize_endpoint(llm.api_url, llm.anthropic());
     if (llm.api_key.empty()) {
-        const std::string var = !llm.api_key_env.empty() ? llm.api_key_env : std::string(d->key_env);
+        const std::string var = !llm.api_key_env.empty() ? llm.api_key_env : d->key_env;
         if (!var.empty()) llm.api_key = env(var.c_str());
     }
     // "auto" picks by provider: local servers get the XML protocol, which works
     // whether or not the server implements native tool calling.
     if (llm.tool_mode != "native" && llm.tool_mode != "xml") {
-        llm.tool_mode = llm.provider == "local" ? "xml" : "native";
+        llm.tool_mode = d->local_server ? "xml" : "native";
     }
-    if (!llm.temperature && llm.provider == "local") llm.temperature = 0.2;
+    if (!llm.temperature && d->local_server) llm.temperature = 0.2;
+    if (llm.model.empty()) llm.model = stored && !stored->default_model.empty() ? stored->default_model : d->default_model;
     if (llm.max_tokens <= 0) llm.max_tokens = 4096;
     if (llm.timeout_sec <= 0) llm.timeout_sec = 900;
 }
@@ -179,15 +264,51 @@ bool apply_profile(Config& cfg, std::string_view name, std::string* error) {
         if (error) *error = "profile '" + std::string(name) + "': " + bad_effort_message(llm.reasoning_effort);
         return false;
     }
-    finalize_llm(llm);
+    finalize_llm(llm, cfg.auth_path);
     cfg.llm = std::move(llm);
     cfg.profile = std::string(name);
+    return true;
+}
+
+ModelSpec parse_model_spec(std::string_view spec) {
+    spec = trim(spec);
+    ModelSpec out;
+    const size_t slash = spec.find('/');
+    if (slash != std::string_view::npos) {
+        if (const ProviderInfo* p = find_provider(spec.substr(0, slash))) {
+            out.provider = p->name;
+            out.model = std::string(trim(spec.substr(slash + 1)));
+            return out;
+        }
+    } else if (const ProviderInfo* p = find_provider(spec)) {
+        out.provider = p->name;
+        return out;
+    }
+    out.model = std::string(spec);
+    return out;
+}
+
+bool select_model(Config& cfg, std::string_view spec, std::string* error) {
+    const std::string name(trim(spec));
+    if (name.empty()) {
+        if (error) *error = "no model given";
+        return false;
+    }
+    if (cfg.profiles.find(name)) return apply_profile(cfg, name, error);
+    const ModelSpec ms = parse_model_spec(name);
+    LlmSettings llm = cfg.llm;
+    if (!ms.provider.empty()) set_provider(llm, ms.provider);
+    if (!ms.model.empty()) llm.model = ms.model;
+    finalize_llm(llm, cfg.auth_path);
+    cfg.llm = std::move(llm);
+    cfg.profile.clear();
     return true;
 }
 
 Config load_config(const ConfigOverrides& ov) {
     Config cfg;
     cfg.config_path = !ov.config_path.empty() ? ov.config_path : default_config_path();
+    cfg.auth_path = ov.auth_path;
     std::string requested_profile;
     if (auto text = read_text_file(cfg.config_path, 1u << 20)) {
         json::ParseError err;
@@ -246,7 +367,7 @@ Config load_config(const ConfigOverrides& ov) {
         cfg.warnings.push_back("ignoring " + bad_effort_message(cfg.llm.reasoning_effort));
         cfg.llm.reasoning_effort.clear();
     }
-    finalize_llm(cfg.llm);
+    finalize_llm(cfg.llm, cfg.auth_path);
 
     if (!env("SLEDGE_PRIVILEGE").empty()) cfg.privilege = env("SLEDGE_PRIVILEGE");
     if (!ov.privilege.empty()) cfg.privilege = ov.privilege;
@@ -319,12 +440,17 @@ json::Value config_json(const Config& cfg, bool redact) {
 std::string config_template() {
     return R"JSON({
   // Model endpoint. "local" talks to an OpenAI-compatible server on the device
-  // (Fenrir or llama-server). Other providers: openai, anthropic, openrouter,
-  // gemini, custom. HTTPS endpoints are reached through `curl`.
+  // (Fenrir or llama-server). Other providers: ollama, github-copilot, anthropic,
+  // openai, gemini, openrouter, xai, deepseek, groq, mistral, together, fireworks,
+  // cerebras, moonshot, zai, custom (`sledge providers` lists them with their
+  // endpoints). `sledge login` signs in to any of them and keeps the key or token
+  // in ~/.config/sledge/auth.json, so this file needs none. HTTPS endpoints are
+  // reached through `curl`.
   "provider": "local",
   "api_url": "http://127.0.0.1:8080/v1/chat/completions",
-  // Keep API keys in environment variables and name them with "api_key_env"
-  // (as the profiles below do) instead of writing "api_key" into this file.
+  // Keep API keys out of this file: sign in with `sledge login`, or set the
+  // provider's environment variable (OPENAI_API_KEY, ...) and name it with
+  // "api_key_env" (as the profiles below do) instead of writing "api_key" here.
   "model": "",
   // "xml" puts tool schemas in the system prompt and reads <tool_call> blocks
   // (works with any local server); "native" uses the API's tools/tool_calls;
@@ -352,10 +478,12 @@ std::string config_template() {
   // with `sledge sessions`, continue with `sledge chat --continue`).
   "save_sessions": true,
 
-  // Switch with `sledge --profile NAME ...` or `/model NAME` in chat.
+  // Switch with `sledge --profile NAME ...` or `/model NAME` in chat. `/model
+  // provider/model` (for example `/model github-copilot/gpt-4.1`) needs no profile.
   "profiles": {
     "fenrir": { "provider": "local", "api_url": "http://127.0.0.1:8080/v1/chat/completions", "tool_mode": "xml" },
     "llama-server": { "provider": "local", "api_url": "http://127.0.0.1:8081/v1/chat/completions", "tool_mode": "native" },
+    "copilot": { "provider": "github-copilot", "model": "gpt-4.1" },
     "claude": { "provider": "anthropic", "model": "claude-sonnet-4-5", "api_key_env": "ANTHROPIC_API_KEY" },
     "gpt": { "provider": "openai", "model": "gpt-5-mini", "api_key_env": "OPENAI_API_KEY" },
     "gemini": { "provider": "gemini", "model": "gemini-2.5-flash", "api_key_env": "GEMINI_API_KEY" },

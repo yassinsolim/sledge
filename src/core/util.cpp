@@ -712,4 +712,13 @@ void sleep_ms(int64_t ms) {
     ::nanosleep(&ts, nullptr);
 }
 
+bool sleep_cancellable(int64_t ms, const std::atomic<bool>* cancel) {
+    const int64_t until = monotonic_ms() + ms;
+    while (monotonic_ms() < until) {
+        if (cancel && cancel->load()) return false;
+        sleep_ms(std::min<int64_t>(100, until - monotonic_ms()));
+    }
+    return !(cancel && cancel->load());
+}
+
 }  // namespace sledge

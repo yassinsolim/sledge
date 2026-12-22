@@ -1,11 +1,12 @@
 // System prompt for Android native development and game optimization, plus the project instructions
-// (AGENTS.md / SLEDGE.md) that are appended to it.
+// (AGENTS.md / SLEDGE.md), the lessons (lessons.md) and the skill catalog that are appended to it.
 #pragma once
 
 #include <string>
 #include <vector>
 
 #include "agent/config.hpp"
+#include "tools/learn.hpp"
 #include "tools/skills.hpp"
 #include "tools/workspace.hpp"
 
@@ -43,6 +44,13 @@ struct PromptContext {
     std::string extra;      // user additions from the config
     ProjectContext project;
     std::vector<tools::Skill> skills;  // listed in the prompt; the model loads one with read_skill
+    tools::LessonsContext lessons{};   // lessons.md of the workspace and of ~/.sledge, within kLessonsPromptBytes
+    // Where the agent runs. `on_android` means this process is on the Android device itself (a Termux session or an
+    // adb shell), so with direct, rish or su the device is the machine the agent works on and it must never run adb.
+    // Privilege::Adb is the other way round: a development computer with a device attached.
+    bool on_android{false};
+    Privilege shell_mode{Privilege::Direct};
+    std::string termux_prefix{};  // $PREFIX inside Termux (where clang, cmake, git, python and pkg live), else empty
 };
 
 std::string build_system_prompt(const PromptContext& ctx);

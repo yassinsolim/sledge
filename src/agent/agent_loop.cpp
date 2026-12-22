@@ -79,10 +79,25 @@ const std::vector<tools::Skill>& Agent::skills() const {
     return *skills_;
 }
 
+const tools::LessonsContext& Agent::lessons() const {
+    if (!lessons_) lessons_ = tools::load_lessons(workspace_.root(), home_dir(), &workspace_);
+    return *lessons_;
+}
+
 std::string Agent::system_prompt() const {
     if (device_line_.empty()) device_line_ = tools::device_summary(shell_);
-    return build_system_prompt(PromptContext{device_line_, describe_privilege(cfg_.shell), workspace_.root(),
-                                             cfg_.system_prompt_extra, project_context(), skills()});
+    PromptContext pc{device_line_, describe_privilege(cfg_.shell), workspace_.root(), cfg_.system_prompt_extra,
+                     project_context(), skills(), lessons()};
+    pc.on_android = running_on_android();
+    pc.shell_mode = cfg_.shell.mode;
+    if (running_in_termux()) pc.termux_prefix = env("PREFIX");
+    return build_system_prompt(pc);
+}
+
+void Agent::refresh_system_prompt() {
+    skills_.reset();
+    lessons_.reset();
+    if (!history_.empty() && history_.front().role == Role::System) history_.front().content = system_prompt();
 }
 
 void Agent::ensure_system_prompt() {
@@ -99,6 +114,7 @@ void Agent::clear() {
     todos_.clear();
     context_.reset();
     skills_.reset();
+    lessons_.reset();
     repaired_tool_calls_ = 0;
     last_prompt_tokens_ = -1;
     last_completion_tokens_ = -1;
@@ -232,6 +248,7 @@ bool Agent::resume(const std::string& path, std::string* error) {
     persist_warned_ = false;
     context_.reset();
     skills_.reset();
+    lessons_.reset();
     repaired_tool_calls_ = loaded->repaired_tool_calls;
     last_prompt_tokens_ = -1;
     last_completion_tokens_ = -1;
@@ -277,6 +294,7 @@ BranchResult Agent::branch(const std::string& label, int exchange_index) {
     persist_warned_ = false;
     context_.reset();
     skills_.reset();
+    lessons_.reset();
     repaired_tool_calls_ = 0;
     last_prompt_tokens_ = -1;
     last_completion_tokens_ = -1;
@@ -423,6 +441,8 @@ RunResult Agent::run(const std::string& user_message, AgentObserver& observer, c
             tool_msg.ok = tr.ok;
             push(std::move(tool_msg), &observer);
             if (ran) {
+                // What the agent just learned or wrote is part of its instructions from the next request on.
+                if (tr.ok && (call.name == "save_lesson" || call.name == "manage_skill")) refresh_system_prompt();
                 for (const std::string& note : registry_.run_post_tool_hooks(call.name, call.arguments, tr, env)) {
                     observer.on_notice(note);
                 }

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "agent/auth.hpp"
 #include "core/http.hpp"
 #include "core/util.hpp"
 
@@ -36,15 +37,6 @@ ToolCall finish_call(std::string id, std::string name, const std::string& raw_ar
     }
     if (call.name.empty() && call.error.empty()) call.error = "tool call without a name";
     return call;
-}
-
-bool sleep_cancellable(int64_t ms, const std::atomic<bool>* cancel) {
-    const int64_t until = monotonic_ms() + ms;
-    while (monotonic_ms() < until) {
-        if (cancel && cancel->load()) return false;
-        sleep_ms(std::min<int64_t>(100, until - monotonic_ms()));
-    }
-    return true;
 }
 
 }  // namespace
@@ -93,7 +85,7 @@ void OpenAiStream::feed(const json::Value& chunk, const StreamSink* sink) {
             result_.content += content;
             if (sink && sink->on_content) sink->on_content(content);
         }
-        for (const char* key : {"reasoning_content", "reasoning"}) {
+        for (const char* key : {"reasoning_content", "reasoning", "reasoning_text"}) {
             const json::Value& r = delta.get(key);
             if (r.is_string() && !r.as_string().empty()) {
                 result_.reasoning += r.as_string();
@@ -202,8 +194,12 @@ ChatResult LlmClient::parse_openai_response(const json::Value& body) {
     const json::Value& choice = body.get("choices")[0];
     const json::Value& msg = choice.get("message");
     r.content = text_of(msg.get("content"));
-    r.reasoning = msg.get("reasoning_content").is_string() ? msg.get("reasoning_content").as_string()
-                                                            : msg.get("reasoning").as_string();
+    for (const char* key : {"reasoning_content", "reasoning", "reasoning_text"}) {
+        if (msg.get(key).is_string() && !msg.get(key).as_string().empty()) {
+            r.reasoning = msg.get(key).as_string();
+            break;
+        }
+    }
     r.tool_calls = parse_openai_tool_calls(msg.get("tool_calls"));
     r.finish_reason = choice.get("finish_reason").as_string();
     const json::Value& usage = body.get("usage");
@@ -316,8 +312,12 @@ json::Value LlmClient::build_openai(const std::vector<Message>& messages, const 
     req.set("messages", std::move(msgs));
     req.set("stream", stream);
     if (s_.temperature) req.set("temperature", *s_.temperature);
-    req.set(s_.provider == "openai" ? "max_completion_tokens" : "max_tokens", s_.max_tokens);
-    if (stream && (s_.provider == "local" || s_.provider == "openai" || s_.provider == "openrouter")) {
+    // OpenAI's newer models and GitHub Copilot (which rejects `max_tokens` for them) want max_completion_tokens;
+    // everything else still speaks max_tokens.
+    req.set(s_.provider == "openai" || s_.provider == "github-copilot" ? "max_completion_tokens" : "max_tokens",
+            s_.max_tokens);
+    // Only servers known to take stream_options: Mistral and Cerebras, among others, refuse fields they do not know.
+    if (stream && (s_.local_server() || s_.provider == "openai" || s_.provider == "openrouter")) {
         req.set("stream_options", json::obj({{"include_usage", true}}));
     }
     if (!s_.reasoning_effort.empty()) req.set("reasoning_effort", s_.reasoning_effort);
@@ -489,9 +489,12 @@ ChatResult LlmClient::chat_once(const std::string& body, const StreamSink* sink,
     }
     if (!resp.error.empty()) {
         r.error = resp.error;
-        if (s_.provider == "local" && (contains(resp.error, "cannot connect") || contains(resp.error, "refused"))) {
-            r.error += ". Is the local model server running? Start Fenrir or llama-server on that port, or choose "
-                       "another provider with --profile / SLEDGE_PROVIDER.";
+        if (s_.local_server() && (contains(resp.error, "cannot connect") || contains(resp.error, "refused"))) {
+            r.error += s_.provider == "ollama"
+                           ? std::string(". Is the local model server running? Start Ollama (`ollama serve`), or choose "
+                                         "another provider with --provider / SLEDGE_PROVIDER.")
+                           : std::string(". Is the local model server running? Start Fenrir or llama-server on that "
+                                         "port, or choose another provider with --profile / SLEDGE_PROVIDER.");
         }
         return r;
     }
@@ -526,14 +529,41 @@ ChatResult LlmClient::chat_once(const std::string& body, const StreamSink* sink,
 
 ChatResult LlmClient::chat(const std::vector<Message>& messages, const json::Value& tools, const StreamSink* sink,
                            const std::atomic<bool>* cancel) const {
-    if (s_.api_url.empty()) {
+    ResolvedAuth auth = resolve_auth(s_, false, cancel);
+    if (!auth.ok) {
         ChatResult r;
-        r.error = "no API URL configured (set api_url in the config, SLEDGE_API_URL, or --api-url)";
+        r.cancelled = cancel && cancel->load();
+        r.error = auth.error;
         return r;
     }
-    if (s_.anthropic() && s_.model.empty()) {
+    ChatResult r = LlmClient(with_auth(s_, auth)).send(messages, tools, sink, cancel);
+    const ProviderInfo* info = find_provider(s_.provider);
+    if (r.http_status == 401 && info && info->auth == AuthKind::OAuthCopilot && r.content.empty() && !r.cancelled) {
+        // A Copilot token the server no longer accepts (revoked, or the clock is off): renew it once and try again.
+        const ResolvedAuth renewed = resolve_auth(s_, true, cancel);
+        if (renewed.ok) r = LlmClient(with_auth(s_, renewed)).send(messages, tools, sink, cancel);
+    }
+    if ((r.http_status == 401 || r.http_status == 403) && auth.api_key.empty() && info && info->auth == AuthKind::ApiKey) {
+        std::string hint = "run `sledge login " + info->name + "`";
+        if (!info->key_env.empty()) hint += " or set " + info->key_env;
+        r.error += " (no API key was sent: " + hint + ")";
+    }
+    return r;
+}
+
+ChatResult LlmClient::send(const std::vector<Message>& messages, const json::Value& tools, const StreamSink* sink,
+                           const std::atomic<bool>* cancel) const {
+    if (s_.api_url.empty()) {
         ChatResult r;
-        r.error = "the anthropic provider needs a model name (SLEDGE_MODEL or --model)";
+        r.error = "no API URL configured (set api_url in the config, SLEDGE_API_URL, or --api-url; `sledge login custom` "
+                  "saves one)";
+        return r;
+    }
+    if ((s_.anthropic() || s_.provider == "ollama") && s_.model.empty()) {
+        ChatResult r;
+        r.error = s_.anthropic() ? "the anthropic provider needs a model name (SLEDGE_MODEL or --model)"
+                                 : "Ollama needs a model name: `sledge models ollama` lists the ones you have pulled; "
+                                   "pass one with --model NAME (or /model ollama/NAME in chat)";
         return r;
     }
     const std::string body = build_request(messages, tools, s_.stream).dump();
@@ -555,6 +585,117 @@ ChatResult LlmClient::chat(const std::vector<Message>& messages, const json::Val
     }
     if (r.error.empty()) postprocess(r, tools);
     return r;
+}
+
+// ---- listing models ---------------------------------------------------------------------------------------------
+
+std::string models_url(const std::string& chat_url) {
+    std::string u(trim(chat_url));
+    while (!u.empty() && u.back() == '/') u.pop_back();
+    for (const std::string_view leaf : {"/chat/completions", "/messages"}) {
+        if (u.size() > leaf.size() && u.compare(u.size() - leaf.size(), leaf.size(), leaf) == 0) {
+            u.resize(u.size() - leaf.size());
+            return u + "/models";
+        }
+    }
+    if (auto parsed = http::parse_url(u)) return parsed->origin() + "/v1/models";
+    return u + "/models";
+}
+
+std::vector<ModelInfo> parse_model_list(const json::Value& body, std::string_view provider) {
+    const json::Value* list = nullptr;
+    if (body.is_array()) {
+        list = &body;
+    } else if (body.get("data").is_array()) {
+        list = &body.get("data");
+    } else if (body.get("models").is_array()) {
+        list = &body.get("models");
+    }
+    std::vector<ModelInfo> all;
+    std::vector<ModelInfo> offered;  // GitHub Copilot: what its model picker shows
+    if (list) {
+        for (const json::Value& item : list->as_array()) {
+            ModelInfo m;
+            if (item.is_string()) {
+                m.id = item.as_string();
+            } else {
+                for (const char* key : {"id", "model", "name"}) {
+                    if (item.get(key).is_string() && !item.get(key).as_string().empty()) {
+                        m.id = item.get(key).as_string();
+                        break;
+                    }
+                }
+                for (const char* key : {"display_name", "name"}) {
+                    if (item.get(key).is_string() && item.get(key).as_string() != m.id) {
+                        m.name = item.get(key).as_string();
+                        break;
+                    }
+                }
+            }
+            if (provider == "gemini" && m.id.rfind("models/", 0) == 0) m.id.erase(0, 7);
+            m.id = std::string(trim(m.id));
+            if (m.id.empty()) continue;
+            if (provider == "github-copilot") {
+                const std::string type = item.get("capabilities").get("type").as_string();
+                if (type == "embeddings" || item.get("policy").get("state").as_string() == "disabled") continue;
+                all.push_back(m);
+                if (item.get("model_picker_enabled").as_bool(true)) offered.push_back(std::move(m));
+                continue;
+            }
+            all.push_back(std::move(m));
+        }
+    }
+    std::vector<ModelInfo> out = provider == "github-copilot" && !offered.empty() ? std::move(offered) : std::move(all);
+    std::sort(out.begin(), out.end(), [](const ModelInfo& a, const ModelInfo& b) { return a.id < b.id; });
+    out.erase(std::unique(out.begin(), out.end(), [](const ModelInfo& a, const ModelInfo& b) { return a.id == b.id; }), out.end());
+    return out;
+}
+
+ModelList fetch_provider_models(const LlmSettings& settings, const std::atomic<bool>* cancel) {
+    ModelList out;
+    const ResolvedAuth auth = resolve_auth(settings, false, cancel);
+    if (!auth.ok) {
+        out.error = auth.error;
+        return out;
+    }
+    const LlmSettings live = with_auth(settings, auth);
+    if (live.api_url.empty()) {
+        out.error = "no endpoint configured for " + live.provider + " (`sledge login custom` saves one, or pass --api-url)";
+        return out;
+    }
+    out.url = models_url(live.api_url);
+    if (live.anthropic()) out.url += "?limit=1000";  // the default page is 20
+    http::RequestOptions opt;
+    opt.connect_timeout_ms = 15000;
+    opt.idle_timeout_ms = 30000;
+    opt.cancel = cancel;
+    const http::Response resp = http::request("GET", out.url, LlmClient(live).request_headers(false), {}, opt);
+    if (resp.cancelled) {
+        out.error = "cancelled";
+        return out;
+    }
+    if (!resp.error.empty()) {
+        out.error = resp.error;
+        if (live.local_server() && (contains(resp.error, "cannot connect") || contains(resp.error, "refused"))) {
+            out.error += ". Is the local model server running?";
+        }
+        return out;
+    }
+    if (!resp.ok()) {
+        out.error = api_error_message(resp.status, resp.body);
+        if ((resp.status == 401 || resp.status == 403) && auth.api_key.empty() && live.provider != "local") {
+            out.error += " (no credentials were sent: run `sledge login " + live.provider + "`)";
+        }
+        return out;
+    }
+    auto body = json::parse(resp.body);
+    if (!body) {
+        out.error = "unexpected answer from " + out.url + ": " + std::string(utf8_prefix(trim(resp.body), 200));
+        return out;
+    }
+    out.models = parse_model_list(*body, live.provider);
+    out.ok = true;
+    return out;
 }
 
 }  // namespace sledge::agent

@@ -49,8 +49,10 @@ add_library(sledge_core STATIC
   src/tools/skills.cpp
   src/tools/extensions.cpp
   src/tools/todo.cpp
+  src/tools/learn.cpp
   src/tools/registry.cpp
   src/agent/config.cpp
+  src/agent/auth.cpp
   src/agent/tool_calls.cpp
   src/agent/llm_client.cpp
   src/agent/session.cpp

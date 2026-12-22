@@ -38,9 +38,17 @@ struct Result {
 };
 
 Result run(const std::vector<std::string>& argv, const Options& options = {});
-// Runs `command` with the platform shell (`/system/bin/sh` on Android).
+// Runs `command` with the platform shell (see shell_path()).
 Result shell(std::string_view command, const Options& options = {});
-const std::string& shell_path();
+
+// The shell that shell() runs commands with. Inside Termux that is $PREFIX/bin/sh, because git, clang, cmake, ninja,
+// python, cargo, npm and everything else `pkg install` brings live in $PREFIX/bin and only Termux's own sh puts them
+// on the PATH; elsewhere it is /system/bin/sh (Android) or /bin/sh. Nothing is cached: $PREFIX is read on every call.
+std::string shell_path();
+// The same choice with the environment made explicit. The first of "<termux_prefix>/bin/sh" (skipped when the prefix
+// is empty), /system/bin/sh and /bin/sh that is an executable file; /bin/sh when none is.
+std::string resolve_shell_path(std::string_view termux_prefix);
+std::string resolve_shell_path();  // resolve_shell_path($PREFIX)
 
 // SIGPIPE is ignored process-wide so broken pipes and sockets surface as EPIPE.
 void ignore_sigpipe();
