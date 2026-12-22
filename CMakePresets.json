@@ -1,0 +1,59 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "host-release",
+      "displayName": "Host (macOS/Linux) release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-host",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "SLEDGE_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "host-debug",
+      "displayName": "Host debug with ASan/UBSan",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-host-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "SLEDGE_BUILD_TESTS": "ON",
+        "SLEDGE_SANITIZE": "ON"
+      }
+    },
+    {
+      "name": "android-arm64",
+      "displayName": "Android arm64-v8a (NDK r27, API 33)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-android",
+      "toolchainFile": "${sourceDir}/cmake/android-ndk.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ANDROID_ABI": "arm64-v8a",
+        "ANDROID_PLATFORM": "android-33",
+        "ANDROID_STL": "c++_static",
+        "SLEDGE_BUILD_TESTS": "ON",
+        "SLEDGE_STATIC_STL": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "host-release", "configurePreset": "host-release" },
+    { "name": "host-debug", "configurePreset": "host-debug" },
+    { "name": "android-arm64", "configurePreset": "android-arm64" }
+  ],
+  "testPresets": [
+    {
+      "name": "host-release",
+      "configurePreset": "host-release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "host-debug",
+      "configurePreset": "host-debug",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

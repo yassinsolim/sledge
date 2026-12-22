@@ -1,0 +1,332 @@
+#include "agent/config.hpp"
+
+#include <algorithm>
+#include <filesystem>
+
+#include "core/util.hpp"
+
+namespace sledge {
+
+namespace {
+
+struct ProviderDefaults {
+    const char* name;
+    const char* url;
+    const char* key_env;
+};
+
+constexpr ProviderDefaults kProviders[] = {
+    {"local", "http://127.0.0.1:8080/v1/chat/completions", ""},
+    {"openai", "https://api.openai.com/v1/chat/completions", "OPENAI_API_KEY"},
+    {"anthropic", "https://api.anthropic.com/v1/messages", "ANTHROPIC_API_KEY"},
+    {"openrouter", "https://openrouter.ai/api/v1/chat/completions", "OPENROUTER_API_KEY"},
+    {"gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "GEMINI_API_KEY"},
+    {"custom", "", ""},
+};
+
+const ProviderDefaults* provider_defaults(std::string_view name) {
+    for (const ProviderDefaults& p : kProviders) {
+        if (name == p.name) return &p;
+    }
+    return nullptr;
+}
+
+std::string canonical_provider(std::string_view name) {
+    const std::string n = to_lower(trim(name));
+    if (n == "fenrir" || n == "llama" || n == "llama-server" || n == "llamacpp" || n == "llama.cpp" || n == "ollama") {
+        return "local";
+    }
+    if (n == "claude") return "anthropic";
+    if (n == "gpt" || n == "chatgpt") return "openai";
+    if (n == "google") return "gemini";
+    return n;
+}
+
+void apply_llm_object(LlmSettings& llm, const json::Value& o) {
+    if (!o.is_object()) return;
+    if (o.get("provider").is_string()) llm.provider = canonical_provider(o.get("provider").as_string());
+    if (o.get("api_url").is_string()) llm.api_url = o.get("api_url").as_string();
+    if (o.get("api_key").is_string()) llm.api_key = o.get("api_key").as_string();
+    if (o.get("api_key_env").is_string()) llm.api_key_env = o.get("api_key_env").as_string();
+    if (o.get("model").is_string()) llm.model = o.get("model").as_string();
+    if (o.get("temperature").is_number()) llm.temperature = o.get("temperature").as_double();
+    if (o.get("max_tokens").is_number()) llm.max_tokens = static_cast<int>(o.get("max_tokens").as_int());
+    if (o.get("stream").is_bool()) llm.stream = o.get("stream").as_bool();
+    if (o.get("timeout_sec").is_number()) llm.timeout_sec = static_cast<int>(o.get("timeout_sec").as_int());
+    if (o.get("tool_mode").is_string()) llm.tool_mode = to_lower(o.get("tool_mode").as_string());
+    if (o.get("headers").is_object()) {
+        llm.extra_headers.clear();
+        for (const json::Member& m : o.get("headers").as_object()) {
+            if (m.value.is_string()) llm.extra_headers.push_back(http::Header{m.key, m.value.as_string()});
+        }
+    }
+}
+
+// Switching providers through env/flags drops endpoint details that belonged
+// to the previous provider.
+void set_provider(LlmSettings& llm, std::string_view provider) {
+    const std::string p = canonical_provider(provider);
+    if (p == llm.provider) return;
+    llm.provider = p;
+    llm.api_url.clear();
+    llm.api_key.clear();
+    llm.api_key_env.clear();
+    llm.model.clear();
+    llm.tool_mode.clear();
+    llm.temperature.reset();
+}
+
+void apply_overrides(LlmSettings& llm, const std::string& provider, const std::string& url, const std::string& key,
+                     const std::string& model, const std::string& tool_mode) {
+    if (!provider.empty()) set_provider(llm, provider);
+    if (!url.empty()) llm.api_url = url;
+    if (!key.empty()) llm.api_key = key;
+    if (!model.empty()) llm.model = model;
+    if (!tool_mode.empty()) llm.tool_mode = to_lower(tool_mode);
+}
+
+}  // namespace
+
+std::string default_config_path() {
+    std::string p = env("SLEDGE_CONFIG");
+    if (!p.empty()) return p;
+    const std::string xdg = env("XDG_CONFIG_HOME");
+    if (!xdg.empty()) return xdg + "/sledge/config.json";
+    return home_dir() + "/.config/sledge/config.json";
+}
+
+std::string infer_provider(std::string_view url) {
+    const std::string u = to_lower(url);
+    if (contains(u, "anthropic.com")) return "anthropic";
+    if (contains(u, "openrouter.ai")) return "openrouter";
+    if (contains(u, "api.openai.com")) return "openai";
+    if (contains(u, "generativelanguage.googleapis.com")) return "gemini";
+    if (contains(u, "127.0.0.1") || contains(u, "localhost") || contains(u, "[::1]") || u.rfind("http://", 0) == 0) {
+        return "local";
+    }
+    return "custom";
+}
+
+std::string normalize_endpoint(std::string_view url, bool anthropic) {
+    std::string u(trim(url));
+    while (!u.empty() && u.back() == '/') u.pop_back();
+    if (u.empty()) return u;
+    const std::string leaf = anthropic ? "/messages" : "/chat/completions";
+    if (u.size() >= leaf.size() && u.compare(u.size() - leaf.size(), leaf.size(), leaf) == 0) return u;
+    auto parsed = http::parse_url(u);
+    if (!parsed) return u;
+    const std::string path = parsed->target;
+    if (path == "/" || path.empty()) return u + "/v1" + leaf;
+    for (const char* base : {"/v1", "/api/v1", "/openai", "/v1beta/openai"}) {
+        const std::string b(base);
+        if (path.size() >= b.size() && path.compare(path.size() - b.size(), b.size(), b) == 0) return u + leaf;
+    }
+    return u;
+}
+
+void finalize_llm(LlmSettings& llm) {
+    if (llm.provider.empty()) llm.provider = llm.api_url.empty() ? "local" : infer_provider(llm.api_url);
+    llm.provider = canonical_provider(llm.provider);
+    const ProviderDefaults* d = provider_defaults(llm.provider);
+    if (!d) {
+        d = provider_defaults("custom");
+        llm.provider = "custom";
+    }
+    if (llm.api_url.empty()) llm.api_url = d->url;
+    llm.api_url = normalize_endpoint(llm.api_url, llm.anthropic());
+    if (llm.api_key.empty()) {
+        const std::string var = !llm.api_key_env.empty() ? llm.api_key_env : std::string(d->key_env);
+        if (!var.empty()) llm.api_key = env(var.c_str());
+    }
+    // "auto" picks by provider: local servers get the XML protocol, which works
+    // whether or not the server implements native tool calling.
+    if (llm.tool_mode != "native" && llm.tool_mode != "xml") {
+        llm.tool_mode = llm.provider == "local" ? "xml" : "native";
+    }
+    if (!llm.temperature && llm.provider == "local") llm.temperature = 0.2;
+    if (llm.max_tokens <= 0) llm.max_tokens = 4096;
+    if (llm.timeout_sec <= 0) llm.timeout_sec = 900;
+}
+
+bool apply_profile(Config& cfg, std::string_view name, std::string* error) {
+    const json::Value* p = cfg.profiles.find(name);
+    if (!p || !p->is_object()) {
+        if (error) {
+            std::string names;
+            for (const json::Member& m : cfg.profiles.as_object()) names += (names.empty() ? "" : ", ") + m.key;
+            *error = "no profile named '" + std::string(name) + "'" + (names.empty() ? "" : " (have: " + names + ")");
+        }
+        return false;
+    }
+    LlmSettings llm = cfg.file_llm;
+    // A profile that names a provider starts from that provider's defaults.
+    if (p->get("provider").is_string()) set_provider(llm, p->get("provider").as_string());
+    apply_llm_object(llm, *p);
+    finalize_llm(llm);
+    cfg.llm = std::move(llm);
+    cfg.profile = std::string(name);
+    return true;
+}
+
+Config load_config(const ConfigOverrides& ov) {
+    Config cfg;
+    cfg.config_path = !ov.config_path.empty() ? ov.config_path : default_config_path();
+    std::string requested_profile;
+    if (auto text = read_text_file(cfg.config_path, 1u << 20)) {
+        json::ParseError err;
+        json::ParseOptions popt;
+        popt.allow_comments = true;
+        popt.allow_trailing_commas = true;
+        auto root = json::parse(*text, &err, popt);
+        if (!root || !root->is_object()) {
+            cfg.warnings.push_back("ignoring " + cfg.config_path + ": " + (root ? "not a JSON object" : err.to_string()));
+        } else {
+            apply_llm_object(cfg.llm, *root);
+            const json::Value& r = *root;
+            if (r.get("privilege").is_string()) cfg.privilege = r.get("privilege").as_string();
+            if (r.get("rish_path").is_string()) cfg.shell.rish_path = r.get("rish_path").as_string();
+            if (r.get("su_path").is_string()) cfg.shell.su_path = r.get("su_path").as_string();
+            if (r.get("adb_path").is_string()) cfg.shell.adb_path = r.get("adb_path").as_string();
+            if (r.get("adb_serial").is_string()) cfg.shell.adb_serial = r.get("adb_serial").as_string();
+            if (r.get("approval").is_string()) cfg.approval = to_lower(r.get("approval").as_string());
+            if (r.get("workspace").is_string()) cfg.workspace = r.get("workspace").as_string();
+            if (r.get("unrestricted_fs").is_bool()) cfg.unrestricted_fs = r.get("unrestricted_fs").as_bool();
+            if (r.get("max_turns").is_number()) cfg.max_turns = static_cast<int>(r.get("max_turns").as_int());
+            if (r.get("max_tool_output_chars").is_number()) {
+                cfg.max_tool_output_chars = static_cast<size_t>(std::max<int64_t>(1000, r.get("max_tool_output_chars").as_int()));
+            }
+            if (r.get("context_budget_chars").is_number()) {
+                cfg.context_budget_chars = static_cast<size_t>(std::max<int64_t>(8000, r.get("context_budget_chars").as_int()));
+            }
+            if (r.get("system_prompt_extra").is_string()) cfg.system_prompt_extra = r.get("system_prompt_extra").as_string();
+            if (r.get("show_reasoning").is_bool()) cfg.show_reasoning = r.get("show_reasoning").as_bool();
+            if (r.get("profiles").is_object()) cfg.profiles = r.get("profiles");
+            if (r.get("profile").is_string()) requested_profile = r.get("profile").as_string();
+        }
+    } else if (!ov.config_path.empty()) {
+        cfg.warnings.push_back("config file not found: " + ov.config_path);
+    } else {
+        cfg.config_path.clear();
+    }
+    cfg.file_llm = cfg.llm;
+
+    if (!env("SLEDGE_PROFILE").empty()) requested_profile = env("SLEDGE_PROFILE");
+    if (!ov.profile.empty()) requested_profile = ov.profile;
+    if (!requested_profile.empty()) {
+        std::string err;
+        if (!apply_profile(cfg, requested_profile, &err)) cfg.warnings.push_back(err);
+    }
+
+    apply_overrides(cfg.llm, env("SLEDGE_PROVIDER"), env("SLEDGE_API_URL"), env("SLEDGE_API_KEY"), env("SLEDGE_MODEL"),
+                    env("SLEDGE_TOOL_MODE"));
+    apply_overrides(cfg.llm, ov.provider, ov.api_url, ov.api_key, ov.model, ov.tool_mode);
+    finalize_llm(cfg.llm);
+
+    if (!env("SLEDGE_PRIVILEGE").empty()) cfg.privilege = env("SLEDGE_PRIVILEGE");
+    if (!ov.privilege.empty()) cfg.privilege = ov.privilege;
+    if (!env("SLEDGE_WORKSPACE").empty()) cfg.workspace = env("SLEDGE_WORKSPACE");
+    if (!ov.workspace.empty()) cfg.workspace = ov.workspace;
+    if (!env("SLEDGE_APPROVAL").empty()) cfg.approval = to_lower(env("SLEDGE_APPROVAL"));
+    if (!ov.approval.empty()) cfg.approval = to_lower(ov.approval);
+    if (!env("SLEDGE_ADB_SERIAL").empty()) cfg.shell.adb_serial = env("SLEDGE_ADB_SERIAL");
+
+    cfg.privilege = to_lower(trim(cfg.privilege));
+    if (cfg.privilege.empty() || cfg.privilege == "auto") {
+        cfg.shell.mode = auto_privilege(cfg.shell);
+    } else if (auto p = parse_privilege(cfg.privilege)) {
+        cfg.shell.mode = *p;
+    } else {
+        cfg.warnings.push_back("unknown privilege '" + cfg.privilege + "' (use auto, direct, rish, su or adb); using direct");
+        cfg.shell.mode = Privilege::Direct;
+    }
+    if (cfg.approval != "ask" && cfg.approval != "auto" && cfg.approval != "deny") {
+        cfg.warnings.push_back("unknown approval '" + cfg.approval + "' (use ask, auto or deny); using ask");
+        cfg.approval = "ask";
+    }
+    if (cfg.workspace.empty()) {
+        std::error_code ec;
+        cfg.workspace = std::filesystem::current_path(ec).string();
+    }
+    cfg.max_turns = std::clamp(cfg.max_turns, 1, 200);
+    return cfg;
+}
+
+json::Value config_json(const Config& cfg, bool redact) {
+    std::string key = cfg.llm.api_key;
+    if (redact && !key.empty()) key = key.size() > 8 ? "****" + key.substr(key.size() - 4) : std::string("****");
+    json::Value headers = json::Value::object();
+    for (const http::Header& h : cfg.llm.extra_headers) headers.set(h.name, redact ? std::string("****") : h.value);
+    json::Value profiles = json::Value::array();
+    for (const json::Member& m : cfg.profiles.as_object()) profiles.push_back(m.key);
+    json::Value warnings = json::Value::array();
+    for (const std::string& w : cfg.warnings) warnings.push_back(w);
+    return json::obj({
+        {"config_path", cfg.config_path.empty() ? json::Value() : json::Value(cfg.config_path)},
+        {"profile", cfg.profile.empty() ? json::Value() : json::Value(cfg.profile)},
+        {"profiles", std::move(profiles)},
+        {"llm", json::obj({{"provider", cfg.llm.provider},
+                           {"api_url", cfg.llm.api_url},
+                           {"api_key", key.empty() ? json::Value() : json::Value(key)},
+                           {"model", cfg.llm.model.empty() ? json::Value() : json::Value(cfg.llm.model)},
+                           {"tool_mode", cfg.llm.tool_mode},
+                           {"temperature", cfg.llm.temperature ? json::Value(*cfg.llm.temperature) : json::Value()},
+                           {"max_tokens", cfg.llm.max_tokens},
+                           {"stream", cfg.llm.stream},
+                           {"timeout_sec", cfg.llm.timeout_sec},
+                           {"headers", std::move(headers)}})},
+        {"privilege", cfg.privilege},
+        {"privilege_mode", privilege_name(cfg.shell.mode)},
+        {"approval", cfg.approval},
+        {"workspace", cfg.workspace},
+        {"unrestricted_fs", cfg.unrestricted_fs},
+        {"max_turns", cfg.max_turns},
+        {"max_tool_output_chars", static_cast<int64_t>(cfg.max_tool_output_chars)},
+        {"context_budget_chars", static_cast<int64_t>(cfg.context_budget_chars)},
+        {"show_reasoning", cfg.show_reasoning},
+        {"warnings", std::move(warnings)},
+    });
+}
+
+std::string config_template() {
+    return R"JSON({
+  // Model endpoint. "local" talks to an OpenAI-compatible server on the device
+  // (Fenrir or llama-server). Other providers: openai, anthropic, openrouter,
+  // gemini, custom. HTTPS endpoints are reached through `curl`.
+  "provider": "local",
+  "api_url": "http://127.0.0.1:8080/v1/chat/completions",
+  // Keep API keys in environment variables and name them with "api_key_env"
+  // (as the profiles below do) instead of writing "api_key" into this file.
+  "model": "",
+  // "xml" puts tool schemas in the system prompt and reads <tool_call> blocks
+  // (works with any local server); "native" uses the API's tools/tool_calls;
+  // "auto" picks xml for local servers and native for hosted APIs.
+  "tool_mode": "xml",
+  "max_tokens": 4096,
+  "stream": true,
+  "timeout_sec": 900,
+
+  // How device commands run: auto, direct (adb shell / root), rish (Shizuku),
+  // su (root), adb (from a computer over USB).
+  "privilege": "auto",
+  "rish_path": "rish",
+
+  // Shell commands and file writes: ask, auto, or deny.
+  "approval": "ask",
+  "workspace": "",
+  "max_turns": 24,
+  "max_tool_output_chars": 12000,
+
+  // Switch with `sledge --profile NAME ...` or `/model NAME` in chat.
+  "profiles": {
+    "fenrir": { "provider": "local", "api_url": "http://127.0.0.1:8080/v1/chat/completions", "tool_mode": "xml" },
+    "llama-server": { "provider": "local", "api_url": "http://127.0.0.1:8081/v1/chat/completions", "tool_mode": "native" },
+    "claude": { "provider": "anthropic", "model": "claude-sonnet-4-5", "api_key_env": "ANTHROPIC_API_KEY" },
+    "gpt": { "provider": "openai", "model": "gpt-5-mini", "api_key_env": "OPENAI_API_KEY" },
+    "gemini": { "provider": "gemini", "model": "gemini-2.5-flash", "api_key_env": "GEMINI_API_KEY" },
+    "openrouter": { "provider": "openrouter", "model": "anthropic/claude-sonnet-4.5", "api_key_env": "OPENROUTER_API_KEY" }
+  }
+}
+)JSON";
+}
+
+}  // namespace sledge

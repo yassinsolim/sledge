@@ -1,0 +1,441 @@
+#include "tools/registry.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <map>
+
+#include "core/util.hpp"
+#include "tools/device_probe.hpp"
+#include "tools/frame_stats.hpp"
+#include "tools/logcat_inspect.hpp"
+#include "tools/perfetto_capture.hpp"
+#include "tools/thermal_watch.hpp"
+
+namespace sledge::tools {
+
+namespace {
+
+json::Value prop(const char* type, const char* description) {
+    return json::obj({{"type", type}, {"description", description}});
+}
+
+json::Value enum_prop(std::initializer_list<const char*> values, const char* description) {
+    json::Value e = json::Value::array();
+    for (const char* v : values) e.push_back(v);
+    return json::obj({{"type", "string"}, {"enum", std::move(e)}, {"description", description}});
+}
+
+json::Value schema(json::Value properties, std::initializer_list<const char*> required = {}) {
+    json::Value req = json::Value::array();
+    for (const char* r : required) req.push_back(r);
+    json::Value s = json::obj({{"type", "object"}, {"properties", std::move(properties)}});
+    if (!req.empty()) s.set("required", std::move(req));
+    return s;
+}
+
+std::string str(const json::Value& args, const char* key, std::string_view fallback = {}) {
+    const json::Value& v = args.get(key);
+    return v.is_string() ? v.as_string() : std::string(fallback);
+}
+
+int64_t integer(const json::Value& args, const char* key, int64_t fallback) {
+    const json::Value& v = args.get(key);
+    return v.is_number() ? v.as_int() : fallback;
+}
+
+double number(const json::Value& args, const char* key, double fallback) {
+    const json::Value& v = args.get(key);
+    return v.is_number() ? v.as_double() : fallback;
+}
+
+bool boolean(const json::Value& args, const char* key, bool fallback) {
+    const json::Value& v = args.get(key);
+    return v.is_bool() ? v.as_bool() : fallback;
+}
+
+std::string error_or(const json::Value& r, std::string ok_text) {
+    if (r.contains("error")) return "error: " + r.get("error").as_string();
+    return ok_text;
+}
+
+}  // namespace
+
+json::Value coerce_arguments(const json::Value& schema_value, const json::Value& args_in, std::string* error) {
+    json::Value args = args_in;
+    if (args.is_null()) args = json::Value::object();
+    if (args.is_string()) {
+        auto parsed = json::parse(args.as_string());
+        if (parsed && parsed->is_object()) args = *parsed;
+    }
+    if (!args.is_object()) {
+        if (error) *error = "arguments must be a JSON object";
+        return json::Value();
+    }
+    const json::Value& props = schema_value.get("properties");
+    for (json::Member& m : args.as_object()) {
+        const json::Value& spec = props.get(m.key);
+        const std::string& type = spec.get("type").as_string();
+        json::Value& v = m.value;
+        if ((type == "integer" || type == "number") && v.is_string()) {
+            if (auto d = parse_double(v.as_string())) {
+                v = type == "integer" ? json::Value(static_cast<int64_t>(*d)) : json::Value(*d);
+            }
+        } else if (type == "integer" && v.is_double()) {
+            v = json::Value(v.as_int());
+        } else if (type == "boolean" && v.is_string()) {
+            const std::string s = to_lower(v.as_string());
+            if (s == "true" || s == "1" || s == "yes") v = json::Value(true);
+            if (s == "false" || s == "0" || s == "no") v = json::Value(false);
+        } else if (type == "boolean" && v.is_number()) {
+            v = json::Value(v.as_double() != 0.0);
+        } else if (type == "string" && (v.is_number() || v.is_bool())) {
+            v = json::Value(v.dump());
+        }
+    }
+    for (const json::Value& r : schema_value.get("required").as_array()) {
+        const json::Value* v = args.find(r.as_string());
+        if (!v || v->is_null()) {
+            if (error) *error = "missing required argument '" + r.as_string() + "'";
+            return json::Value();
+        }
+    }
+    return args;
+}
+
+void ToolRegistry::add(ToolSpec spec) { tools_.push_back(std::move(spec)); }
+
+const ToolSpec* ToolRegistry::find(std::string_view name) const {
+    for (const ToolSpec& t : tools_) {
+        if (t.name == name) return &t;
+    }
+    return nullptr;
+}
+
+json::Value ToolRegistry::openai_tools() const {
+    json::Value list = json::Value::array();
+    for (const ToolSpec& t : tools_) {
+        list.push_back(json::obj({{"type", "function"},
+                                  {"function", json::obj({{"name", t.name},
+                                                          {"description", t.description},
+                                                          {"parameters", t.parameters}})}}));
+    }
+    return list;
+}
+
+std::string ToolRegistry::approval_reason(std::string_view name, const json::Value& args) const {
+    const ToolSpec* t = find(name);
+    if (!t || !t->approval) return {};
+    std::string err;
+    json::Value coerced = coerce_arguments(t->parameters, args, &err);
+    return t->approval(coerced.is_null() ? args : coerced);
+}
+
+ToolResult ToolRegistry::call(std::string_view name, const json::Value& args, ToolEnv& env) const {
+    ToolResult result;
+    const int64_t start = monotonic_ms();
+    const ToolSpec* t = find(name);
+    if (!t) {
+        std::string names;
+        for (const ToolSpec& s : tools_) names += (names.empty() ? "" : ", ") + s.name;
+        result.ok = false;
+        result.data = json::obj({{"error", "unknown tool '" + std::string(name) + "'. Available: " + names}});
+        result.summary = "unknown tool";
+        return result;
+    }
+    std::string err;
+    json::Value coerced = coerce_arguments(t->parameters, args, &err);
+    if (!err.empty()) {
+        result.ok = false;
+        result.data = json::obj({{"error", err}});
+        result.summary = "error: " + err;
+        return result;
+    }
+    try {
+        result.data = t->run(coerced, env);
+    } catch (const std::exception& e) {
+        result.data = json::obj({{"error", std::string("tool failed: ") + e.what()}});
+    }
+    result.ok = !result.data.contains("error");
+    result.summary = t->summarize ? t->summarize(result.data) : error_or(result.data, "done");
+    result.elapsed_ms = monotonic_ms() - start;
+    return result;
+}
+
+ToolRegistry build_default_registry() {
+    ToolRegistry reg;
+
+    reg.add({"device_probe",
+             "Inventory of the Android device: model/SoC/build, CPU clusters with clocks and caps, Adreno GPU clocks, "
+             "OpenCL/Vulkan/GLES driver versions, memory, storage, battery, thermals, displays and privilege mode.",
+             schema(json::obj({{"gpu_api", prop("boolean", "Query OpenCL/Vulkan drivers (default true)")}})),
+             [](const json::Value& a, ToolEnv& env) {
+                 return probe_device(env.shell, ProbeOptions{boolean(a, "gpu_api", true)});
+             },
+             [](const json::Value& r) {
+                 const json::Value& d = r.get("device");
+                 std::string s = d.is_object() ? d.get("model").as_string() + ", " + d.get("soc_model").as_string() +
+                                                     ", Android " + d.get("android").as_string()
+                                               : std::string("host (no Android device)");
+                 s += strf("; %lld cores", static_cast<long long>(r.get("cpu").get("cores").as_int()));
+                 const json::Value& m = r.get("memory");
+                 if (m.is_object()) {
+                     s += strf("; %.1f/%.1f GiB RAM free", static_cast<double>(m.get("available_mb").as_int()) / 1024.0,
+                               static_cast<double>(m.get("total_mb").as_int()) / 1024.0);
+                 }
+                 return s;
+             },
+             {}});
+
+    reg.add({"frame_stats",
+             "Measure real frame pacing of an app or game over a sample window: average FPS, frame-time "
+             "p50/p90/p95/p99, jank over 16.67 ms and 8.33 ms (120 Hz), plus a thermal/clock snapshot. Uses dumpsys "
+             "gfxinfo framestats, or SurfaceFlinger present times for Vulkan/GLES games.",
+             schema(json::obj({{"package", prop("string", "Package name; default is the foreground app")},
+                               {"wait_sec", prop("number", "Sample window in seconds (default 5)")},
+                               {"reset", prop("boolean", "Reset gfxinfo counters first (default true)")},
+                               {"source", enum_prop({"auto", "gfxinfo", "surfaceflinger"}, "Frame source (default auto)")}})),
+             [](const json::Value& a, ToolEnv& env) {
+                 FrameStatsOptions o;
+                 o.package = str(a, "package");
+                 o.wait_sec = number(a, "wait_sec", 5);
+                 o.reset = boolean(a, "reset", true);
+                 o.source = str(a, "source", "auto");
+                 o.cancel = env.cancel;
+                 return frame_stats(env.shell, o);
+             },
+             [](const json::Value& r) {
+                 if (r.contains("error") && !r.get("frames").as_int()) return "error: " + r.get("error").as_string();
+                 const json::Value& ft = r.get("frame_time_ms");
+                 return strf("%s %.1f fps, p50 %.2f / p95 %.2f / p99 %.2f ms, jank>8.33 %.1f%%, >16.67 %.1f%% (%s)",
+                             r.get("package").as_string().c_str(), r.get("fps_avg").as_double(), ft.get("p50").as_double(),
+                             ft.get("p95").as_double(), ft.get("p99").as_double(),
+                             r.get("jank").get("over_8_33ms_pct").as_double(),
+                             r.get("jank").get("over_16_67ms_pct").as_double(), r.get("source").as_string().c_str());
+             },
+             {}});
+
+    reg.add({"thermal_watch",
+             "Sample thermal zones plus CPU cluster and GPU clocks/caps at an interval; reports peak and mean "
+             "temperatures per category and throttling (clock-cap drops, GPU thermal power level, cooling devices).",
+             schema(json::obj({{"duration_sec", prop("number", "How long to watch (default 10, max 600)")},
+                               {"interval_ms", prop("integer", "Sampling interval in ms (default 1000, min 200)")}})),
+             [](const json::Value& a, ToolEnv& env) {
+                 WatchOptions o;
+                 o.duration_sec = std::clamp(number(a, "duration_sec", 10), 1.0, 600.0);
+                 o.interval_ms = static_cast<int>(std::clamp<int64_t>(integer(a, "interval_ms", 1000), 200, 60000));
+                 o.cancel = env.cancel;
+                 return thermal_watch(env.shell, o);
+             },
+             [](const json::Value& r) { return error_or(r, r.get("verdict").as_string()); },
+             {}});
+
+    reg.add({"perfetto_capture",
+             "Record a Perfetto system trace for N seconds (sched, CPU/GPU frequency, gfx/view/dalvik atrace, "
+             "SurfaceFlinger frame timeline, memory, power). Returns the trace path and size for ui.perfetto.dev.",
+             schema(json::obj({{"package", prop("string", "App to trace (enables its atrace tags)")},
+                               {"duration_sec", prop("integer", "Trace length in seconds (default 10)")},
+                               {"out_path", prop("string", "Optional local copy destination")}})),
+             [](const json::Value& a, ToolEnv& env) {
+                 PerfettoOptions o;
+                 o.package = str(a, "package");
+                 o.duration_sec = static_cast<int>(integer(a, "duration_sec", 10));
+                 std::string out = str(a, "out_path");
+                 if (!out.empty()) {
+                     std::string err;
+                     auto resolved = env.workspace.resolve(out, true, &err);
+                     if (!resolved) return json::obj({{"status", "failed"}, {"error", err}});
+                     o.out_path = *resolved;
+                 }
+                 o.cancel = env.cancel;
+                 json::Value r = perfetto_capture(env.shell, o);
+                 if (r.get("status").as_string() != "ok" && !r.contains("error")) r.set("error", "capture failed");
+                 return r;
+             },
+             [](const json::Value& r) {
+                 if (r.contains("error")) return "error: " + r.get("error").as_string();
+                 return "trace " + human_bytes(static_cast<uint64_t>(r.get("bytes").as_int())) + " at " +
+                        r.get("local_path").string_or(r.get("device_path").as_string());
+             },
+             {}});
+
+    reg.add({"logcat_inspect",
+             "Recent logcat filtered by package/tag/priority, with extracted incidents: native crashes (SIGSEGV/SIGABRT "
+             "with backtrace), Java crashes, ANRs, Vulkan/GLES errors, GPU faults and low-memory kills.",
+             schema(json::obj({{"package", prop("string", "Only lines from this app's processes")},
+                               {"tag", prop("string", "Only this log tag")},
+                               {"priority", enum_prop({"V", "D", "I", "W", "E", "F"}, "Minimum priority (default V)")},
+                               {"lines", prop("integer", "Max lines returned (default 200)")},
+                               {"errors_only", prop("boolean", "Only E/F lines (default false)")}})),
+             [](const json::Value& a, ToolEnv& env) {
+                 LogcatOptions o;
+                 o.package = str(a, "package");
+                 o.tag = str(a, "tag");
+                 const std::string prio = str(a, "priority", "V");
+                 o.min_priority = prio.empty() ? 'V' : static_cast<char>(std::toupper(static_cast<unsigned char>(prio[0])));
+                 o.lines = static_cast<int>(integer(a, "lines", 200));
+                 o.errors_only = boolean(a, "errors_only", false);
+                 return logcat_inspect(env.shell, o);
+             },
+             [](const json::Value& r) {
+                 if (r.contains("error")) return "error: " + r.get("error").as_string();
+                 std::map<std::string, int> kinds;
+                 for (const json::Value& i : r.get("incidents").as_array()) ++kinds[i.get("kind").as_string()];
+                 std::string s = strf("%lld lines, %zu incident(s)", static_cast<long long>(r.get("lines_matched").as_int()),
+                                      r.get("incidents").size());
+                 for (const auto& [k, n] : kinds) s += strf(" %s=%d", k.c_str(), n);
+                 return s;
+             },
+             {}});
+
+    reg.add({"read_file",
+             "Read a text file with line numbers. Pages with start_line/max_lines; follow next_start_line for more.",
+             schema(json::obj({{"path", prop("string", "File path (relative to the workspace or absolute)")},
+                               {"start_line", prop("integer", "First line, 1-based (default 1)")},
+                               {"max_lines", prop("integer", "Max lines (default 400)")}}),
+                    {"path"}),
+             [](const json::Value& a, ToolEnv& env) {
+                 return env.workspace.read_file(str(a, "path"), integer(a, "start_line", 1), integer(a, "max_lines", 400));
+             },
+             [](const json::Value& r) {
+                 return error_or(r, strf("%s lines %lld-%lld of %lld", r.get("path").as_string().c_str(),
+                                         static_cast<long long>(r.get("start_line").as_int()),
+                                         static_cast<long long>(r.get("end_line").as_int()),
+                                         static_cast<long long>(r.get("total_lines").as_int())));
+             },
+             {}});
+
+    reg.add({"write_file",
+             "Create or overwrite a file inside the workspace with the given content.",
+             schema(json::obj({{"path", prop("string", "File path")}, {"content", prop("string", "Full file content")}}),
+                    {"path", "content"}),
+             [](const json::Value& a, ToolEnv& env) { return env.workspace.write_file(str(a, "path"), str(a, "content")); },
+             [](const json::Value& r) {
+                 return error_or(r, strf("wrote %lld bytes to %s", static_cast<long long>(r.get("bytes").as_int()),
+                                         r.get("path").as_string().c_str()));
+             },
+             [](const json::Value& a) {
+                 return strf("write %zu bytes to %s", str(a, "content").size(), str(a, "path").c_str());
+             }});
+
+    reg.add({"edit_file",
+             "Replace an exact string in a file. old_string must match exactly once unless replace_all is true; include "
+             "enough surrounding lines to make it unique.",
+             schema(json::obj({{"path", prop("string", "File path")},
+                               {"old_string", prop("string", "Exact text to replace")},
+                               {"new_string", prop("string", "Replacement text")},
+                               {"replace_all", prop("boolean", "Replace every occurrence (default false)")}}),
+                    {"path", "old_string", "new_string"}),
+             [](const json::Value& a, ToolEnv& env) {
+                 return env.workspace.edit_file(str(a, "path"), str(a, "old_string"), str(a, "new_string"),
+                                                boolean(a, "replace_all", false));
+             },
+             [](const json::Value& r) {
+                 return error_or(r, strf("%lld replacement(s) in %s at line %lld",
+                                         static_cast<long long>(r.get("replacements").as_int()),
+                                         r.get("path").as_string().c_str(),
+                                         static_cast<long long>(r.get("first_line").as_int())));
+             },
+             [](const json::Value& a) { return "edit " + str(a, "path"); }});
+
+    reg.add({"list_files",
+             "List a directory (sizes in bytes; directories end with '/'). recursive=true walks the tree and skips "
+             ".git, build* and similar.",
+             schema(json::obj({{"path", prop("string", "Directory (default workspace root)")},
+                               {"recursive", prop("boolean", "Walk subdirectories (default false)")},
+                               {"max_entries", prop("integer", "Limit (default 300)")}})),
+             [](const json::Value& a, ToolEnv& env) {
+                 return env.workspace.list_files(str(a, "path", "."), boolean(a, "recursive", false),
+                                                 integer(a, "max_entries", 300));
+             },
+             [](const json::Value& r) { return error_or(r, strf("%zu entries", r.get("entries").size())); },
+             {}});
+
+    reg.add({"grep_files",
+             "Search file contents with a regex (ECMAScript syntax). Returns file:line: text matches.",
+             schema(json::obj({{"pattern", prop("string", "Regular expression")},
+                               {"path", prop("string", "File or directory (default workspace root)")},
+                               {"glob", prop("string", "File name filter, comma separated, e.g. *.cpp,*.h")},
+                               {"ignore_case", prop("boolean", "Case-insensitive (default false)")},
+                               {"max_results", prop("integer", "Limit (default 100)")}}),
+                    {"pattern"}),
+             [](const json::Value& a, ToolEnv& env) {
+                 return env.workspace.grep_files(str(a, "pattern"), str(a, "path", "."), str(a, "glob"),
+                                                 boolean(a, "ignore_case", false), integer(a, "max_results", 100));
+             },
+             [](const json::Value& r) {
+                 return error_or(r, strf("%zu match(es) in %lld files scanned", r.get("matches").size(),
+                                         static_cast<long long>(r.get("files_scanned").as_int())));
+             },
+             {}});
+
+    reg.add({"shell_exec",
+             "Run a shell command (sh -c) in the workspace: builds (cmake, ninja, ndk-build, gradle), git, scripts. "
+             "privileged=true runs it through the device privilege wrapper (rish/su/adb) for pm, am, cmd, dumpsys, "
+             "settings, setprop. Background processes must redirect their output.",
+             schema(json::obj({{"command", prop("string", "Command line")},
+                               {"cwd", prop("string", "Working directory (default workspace root)")},
+                               {"timeout_sec", prop("integer", "Timeout in seconds (default 120, max 3600)")},
+                               {"privileged", prop("boolean", "Run with device shell privileges (default false)")}}),
+                    {"command"}),
+             [](const json::Value& a, ToolEnv& env) {
+                 ShellExecOptions o;
+                 o.command = str(a, "command");
+                 o.cwd = str(a, "cwd");
+                 o.timeout_sec = static_cast<int>(integer(a, "timeout_sec", 120));
+                 o.privileged = boolean(a, "privileged", false);
+                 o.cancel = env.cancel;
+                 return shell_exec(env.shell, env.workspace, o);
+             },
+             [](const json::Value& r) {
+                 if (r.contains("error")) return "error: " + r.get("error").as_string();
+                 if (r.get("timed_out").as_bool()) return std::string("timed out");
+                 return strf("exit %lld in %.1fs", static_cast<long long>(r.get("exit_code").as_int()),
+                             static_cast<double>(r.get("elapsed_ms").as_int()) / 1000.0);
+             },
+             [](const json::Value& a) {
+                 return std::string(boolean(a, "privileged", false) ? "run privileged: " : "run: ") + str(a, "command");
+             }});
+
+    reg.add({"app_control",
+             "Manage apps for the build/test loop: launch (reports cold-start time), stop, install an APK (streams it, "
+             "works from Termux), uninstall, clear data, info (version, SDKs, ABI, debuggable), list third-party apps.",
+             schema(json::obj({{"action", enum_prop({"launch", "stop", "install", "uninstall", "clear", "info", "list"},
+                                                    "What to do")},
+                               {"package", prop("string", "Package name")},
+                               {"apk", prop("string", "APK path for install")},
+                               {"activity", prop("string", "Activity for launch (default: launcher activity)")}}),
+                    {"action"}),
+             [](const json::Value& a, ToolEnv& env) {
+                 AppControlOptions o;
+                 o.action = str(a, "action");
+                 o.package = str(a, "package");
+                 o.apk = str(a, "apk");
+                 o.activity = str(a, "activity");
+                 o.cancel = env.cancel;
+                 return app_control(env.shell, env.workspace, o);
+             },
+             [](const json::Value& r) {
+                 if (r.contains("error") && !r.get("launched").as_bool()) return "error: " + r.get("error").as_string();
+                 if (r.contains("packages")) return strf("%zu packages", r.get("packages").size());
+                 if (r.contains("total_time_ms")) {
+                     return strf("launched %s in %lld ms (%s)", r.get("package").as_string().c_str(),
+                                 static_cast<long long>(r.get("total_time_ms").as_int()),
+                                 r.get("launch_state").string_or("?").c_str());
+                 }
+                 if (r.get("installed").as_bool()) return "installed " + r.get("apk").as_string();
+                 if (r.contains("version_name")) {
+                     return r.get("package").as_string() + " " + r.get("version_name").as_string();
+                 }
+                 return std::string("done");
+             },
+             [](const json::Value& a) -> std::string {
+                 const std::string action = to_lower(str(a, "action"));
+                 if (action == "install") return "install " + str(a, "apk");
+                 if (action == "uninstall" || action == "clear") return action + " " + str(a, "package");
+                 return {};
+             }});
+
+    return reg;
+}
+
+}  // namespace sledge::tools

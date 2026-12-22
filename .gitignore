@@ -1,0 +1,17 @@
+# Build trees (build-host, build-android, build-termux, ...)
+/build*/
+/out/
+compile_commands.json
+.cache/
+
+# Captured traces and local scratch
+*.pftrace
+*.perfetto-trace
+sledge-traces/
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
