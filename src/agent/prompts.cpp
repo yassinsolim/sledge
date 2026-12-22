@@ -23,9 +23,22 @@ std::string cut_cleanly(std::string_view text, size_t limit) {
     return std::string(trim(head));
 }
 
+// The characters that could end the <skills> block early.
+std::string escape_markup(std::string_view text) {
+    std::string out;
+    for (const char c : text) {
+        if (c == '<') out += "&lt;";
+        else if (c == '>') out += "&gt;";
+        else if (c == '&') out += "&amp;";
+        else out.push_back(c);
+    }
+    return out;
+}
+
 }  // namespace
 
-ProjectContext load_project_context(const std::string& workspace_root, const std::string& home) {
+ProjectContext load_project_context(const std::string& workspace_root, const std::string& home,
+                                    const tools::Workspace* guard) {
     struct Candidate {
         std::string label;
         std::string path;
@@ -45,6 +58,7 @@ ProjectContext load_project_context(const std::string& workspace_root, const std
     for (const Candidate& c : candidates) {
         struct stat st {};
         if (::stat(c.path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (guard && guard->is_private(c.path)) continue;
         const std::pair<dev_t, ino_t> id{st.st_dev, st.st_ino};
         if (std::find(seen.begin(), seen.end(), id) != seen.end()) continue;
         seen.push_back(id);
@@ -117,6 +131,14 @@ Keep answers short: what you measured, what it means, what to do next.)";
         for (const ContextFile& f : ctx.project.files) {
             p += "\n\n## " + f.label + (f.global ? " (global)" : " (workspace)") + "\n\n" + f.text;
         }
+    }
+    if (!ctx.skills.empty()) {
+        p += "\n\n# Skills\n\nSkills are written instructions for particular jobs. When the task matches one, call "
+             "read_skill with its name and follow it before you start.\n<skills>";
+        for (const tools::Skill& s : ctx.skills) {
+            p += "\n- " + escape_markup(s.name) + ": " + escape_markup(s.description);
+        }
+        p += "\n</skills>";
     }
     return p;
 }

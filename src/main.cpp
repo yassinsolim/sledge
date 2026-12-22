@@ -29,6 +29,7 @@
 #include "tools/logcat_inspect.hpp"
 #include "tools/perfetto_capture.hpp"
 #include "tools/registry.hpp"
+#include "tools/skills.hpp"
 #include "tools/thermal_watch.hpp"
 #include "tools/todo.hpp"
 #include "tools/workspace.hpp"
@@ -611,6 +612,10 @@ void print_resumed(const agent::Agent& ag) {
     const agent::AgentStats st = ag.stats();
     print(term::bold("resumed ") + (ag.session_id().empty() ? std::string("session") : ag.session_id()) +
           strf(": %d prompt(s), %zu message(s), %d tool call(s)\n", st.turns, st.messages, st.tool_calls));
+    if (ag.repaired_tool_calls() > 0) {
+        print(term::yellow(strf("%d tool call(s) never finished before the session ended; marked interrupted, not re-run",
+                                ag.repaired_tool_calls())) + "\n");
+    }
     for (size_t i = ag.history().size(); i-- > 0;) {
         if (ag.history()[i].role != agent::Role::User) continue;
         print(term::dim("last prompt: " + preview(ag.history()[i].content, 100)) + "\n");
@@ -756,6 +761,27 @@ bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, Term
         print("approval: " + ag.config().approval + "\n");
     } else if (cmd == "/tools") {
         print_tool_list(env.registry);
+    } else if (cmd == "/skills") {
+        const std::vector<tools::Skill> skills = tools::discover_skills(env.workspace.root(), home_dir(), &env.workspace);
+        if (skills.empty()) {
+            print(term::dim("no skills: add ~/.sledge/skills/<name>/SKILL.md or <workspace>/.sledge/skills/<name>/SKILL.md "
+                            "with `name:` and `description:` frontmatter") + "\n");
+        }
+        for (const tools::Skill& sk : skills) {
+            print(term::bold(strf("%-20s", sk.name.c_str())) + " " + sk.description +
+                  term::dim(sk.global ? "  (global)" : "  (workspace)") + "\n");
+        }
+    } else if (cmd == "/prompts") {
+        const std::vector<tools::PromptTemplate> prompts =
+            tools::discover_prompts(env.workspace.root(), home_dir(), &env.workspace);
+        if (prompts.empty()) {
+            print(term::dim("no prompt templates: add ~/.sledge/prompts/<name>.md or <workspace>/.sledge/prompts/<name>.md") +
+                  "\n");
+        }
+        for (const tools::PromptTemplate& t : prompts) {
+            print(term::bold(strf("/%-19s", t.name.c_str())) + " " + t.description +
+                  term::dim(t.global ? "  (global)" : "  (workspace)") + "\n");
+        }
     } else if (cmd == "/help" || cmd == "/?") {
         print("/status                model, session, context use, turns and tool calls\n"
               "/sessions              list saved conversations\n"
@@ -773,6 +799,9 @@ bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, Term
               "/model [name|profile]  show or switch the model\n"
               "/approve ask|auto|deny approval for shell commands and file writes\n"
               "/tools                 list agent tools\n"
+              "/skills                list skills (the model loads them with read_skill)\n"
+              "/prompts               list prompt templates\n"
+              "/prompt <name> [args]  run a prompt template (or just /<name> [args])\n"
               "/clear                 start a new conversation (the old one stays saved)\n"
               "/quit                  exit (Ctrl+D also works)\n"
               "Ctrl+C stops the current answer.\n");
@@ -780,6 +809,29 @@ bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, Term
         return false;
     }
     return true;
+}
+
+// `/prompt <name> [args]` or `/<name> [args]` with the name of a prompt template: the user message the template
+// expands to. Empty `message` and `error` when `text` is neither. `explicit_command` is true for /prompt.
+std::string expand_template_command(const std::string& text, const Env& env, bool explicit_command, std::string* error) {
+    const size_t split_at = text.find_first_of(" \t");
+    std::string name = text.substr(1, split_at == std::string::npos ? std::string::npos : split_at - 1);
+    std::string args = split_at == std::string::npos ? std::string() : std::string(trim(text.substr(split_at)));
+    if (explicit_command) {
+        const size_t name_end = args.find_first_of(" \t");
+        name = args.substr(0, name_end);
+        args = name_end == std::string::npos ? std::string() : std::string(trim(args.substr(name_end)));
+        if (name.empty()) {
+            *error = "usage: /prompt <name> [args]   (/prompts lists them)";
+            return {};
+        }
+    }
+    const std::string wanted = to_lower(name);
+    for (const tools::PromptTemplate& t : tools::discover_prompts(env.workspace.root(), home_dir(), &env.workspace)) {
+        if (to_lower(t.name) == wanted) return tools::expand_prompt_template(t, args);
+    }
+    if (explicit_command) *error = "no prompt template '" + name + "' (/prompts lists them)";
+    return {};
 }
 
 int cmd_chat(const Cli& cli, Env& env) {
@@ -837,6 +889,7 @@ int cmd_chat(const Cli& cli, Env& env) {
     }
     const std::string context_files = context_files_text(ag.project_context());
     if (!context_files.empty()) print(term::dim("project instructions: " + context_files) + "\n");
+    if (!ag.skills().empty()) print(term::dim(strf("%zu skill(s) available (/skills)", ag.skills().size())) + "\n");
 
     int64_t last_interrupt = 0;
     while (true) {
@@ -858,16 +911,31 @@ int cmd_chat(const Cli& cli, Env& env) {
         }
         const std::string text(trim(*line));
         if (text.empty()) continue;
+        std::string message = text;
         if (text[0] == '/') {
-            bool quit = false;
-            if (!run_slash_command(text, ag, env, obs, &quit)) {
-                print(term::yellow("unknown command; /help lists them") + "\n");
+            const auto words = split_ws(text);
+            std::string expand_error;
+            std::string expanded;
+            if (to_lower(words[0]) == "/prompt") {
+                expanded = expand_template_command(text, env, true, &expand_error);
+            } else {
+                bool quit = false;
+                if (run_slash_command(text, ag, env, obs, &quit)) {
+                    if (quit) break;
+                    continue;
+                }
+                expanded = expand_template_command(text, env, false, &expand_error);
+                if (expanded.empty()) expand_error = "unknown command; /help lists them";
             }
-            if (quit) break;
-            continue;
+            if (expanded.empty()) {
+                print(term::yellow(expand_error) + "\n");
+                continue;
+            }
+            print(term::dim("prompt template: " + preview(expanded, 100)) + "\n");
+            message = std::move(expanded);
         }
         const int64_t start = monotonic_ms();
-        agent::RunResult r = ag.run(text, obs, &g_interrupted);
+        agent::RunResult r = ag.run(message, obs, &g_interrupted);
         obs.finish_line();
         if (!r.error.empty()) {
             print(term::red("error: ") + r.error + term::dim("  (/undo removes the prompt so you can retry)") + "\n");

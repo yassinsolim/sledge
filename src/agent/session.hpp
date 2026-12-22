@@ -11,7 +11,8 @@
 //
 // Lines are only ever appended, so a crash costs at most the last line and nothing is rewritten. Loading replays
 // the file: an undo marker removes the last exchange, malformed lines are skipped. The system prompt is not stored;
-// it is rebuilt when a session continues.
+// it is rebuilt when a session continues. A tool call whose result never reached the file (a crash or kill during
+// the call) gets an "[interrupted ...]" result when the session is loaded; the file itself is not rewritten.
 #pragma once
 
 #include <cstdint>
@@ -53,7 +54,17 @@ struct LoadedSession {
     SessionMeta meta;               // model and provider as of the last model change
     std::vector<Message> messages;  // undo markers applied; never a system message
     int skipped_lines = 0;          // malformed lines (an append cut short by a crash)
+    int repaired_tool_calls = 0;    // tool calls with no result (the session ended mid-turn) given a synthetic one
 };
+
+// The result text of a tool call that never finished because the session ended first.
+constexpr const char* kInterruptedToolResult =
+    "[interrupted: tool execution did not complete before the previous session ended]";
+
+// Gives every tool call that has no matching tool message a synthetic one, right after the results that did
+// arrive for that assistant turn, so the next request is valid for OpenAI and Anthropic. The tool is not run
+// again. Returns how many results were added.
+int repair_interrupted_tool_calls(std::vector<Message>& messages);
 
 // $XDG_DATA_HOME/sledge/sessions, else ~/.sledge/sessions.
 std::string default_sessions_dir();

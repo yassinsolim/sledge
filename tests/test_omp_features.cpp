@@ -29,6 +29,7 @@
 #include "server/web_ui.hpp"
 #include "test_framework.hpp"
 #include "tools/registry.hpp"
+#include "tools/skills.hpp"
 #include "tools/todo.hpp"
 #include "tools/workspace.hpp"
 
@@ -909,7 +910,7 @@ TEST(project_context_is_discovered_and_injected) {
     CHECK_EQ(ctx.files[2].label, std::string("SLEDGE.md"));
     CHECK_EQ(ctx.files[2].path, ws.sub("SLEDGE.md"));
 
-    ag::PromptContext pc{"AYN Thor, SM8550", "the shell user", ws.str(), "", ctx};
+    ag::PromptContext pc{"AYN Thor, SM8550", "the shell user", ws.str(), "", ctx, {}};
     const std::string prompt = ag::build_system_prompt(pc);
     CHECK(contains(prompt, "# Project context"));
     CHECK(contains(prompt, "## AGENTS.md (workspace)"));
@@ -1742,6 +1743,386 @@ void inline_call_scenario(bool stream) {
 TEST(agent_runs_muse_glimmer_inline_calls_from_a_stream) { inline_call_scenario(true); }
 
 TEST(agent_runs_muse_glimmer_inline_calls_from_a_json_reply) { inline_call_scenario(false); }
+
+// ---- interrupted tool calls ---------------------------------------------------------------------------------------
+
+namespace {
+
+// A reply that streams `text` and stops.
+std::function<void(http::ResponseWriter&)> text_reply(const std::string& text) {
+    return [text](http::ResponseWriter& w) {
+        w.begin_stream(200, "text/event-stream");
+        w.write_chunk(sse(delta_chunk(json::obj({{"role", "assistant"}, {"content", text}}))));
+        w.write_chunk(sse(delta_chunk(json::Value::object(), "stop")));
+        w.write_chunk("data: [DONE]\n\n");
+        w.end_stream();
+    };
+}
+
+std::vector<ag::Message> two_calls_cut_after(size_t results) {
+    std::vector<ag::Message> h;
+    h.push_back(user_msg("Profile it"));
+    h.push_back(assistant_msg("Measuring.", "", {make_call("call_a", "frame_stats", json::Value::object()),
+                                                   make_call("call_b", "thermal_watch", json::Value::object())}));
+    if (results >= 1) h.push_back(tool_msg("call_a", "frame_stats", R"({"fps":60})", "60 fps"));
+    return h;
+}
+
+}  // namespace
+
+TEST(resume_repairs_tool_calls_that_never_got_a_result) {
+    const std::string interrupted = ag::kInterruptedToolResult;
+    CHECK(contains(interrupted, "[interrupted: tool execution did not complete before the previous session ended]"));
+
+    for (const size_t results : {size_t(0), size_t(1)}) {
+        Scratch ws("repair-ws"), sessions("repair-sessions");
+        const std::string path = write_session(sessions.sub("s"), "20261222-100000-aaaa", two_calls_cut_after(results));
+        REQUIRE(!path.empty());
+        const std::string before = *read_text_file(path);
+        const auto count_message_lines = [](const std::string& text) {
+            size_t n = 0;
+            for (std::string_view line : split_lines(text)) n += contains(line, "\"type\":\"message\"") ? 1 : 0;
+            return n;
+        };
+
+        std::string err;
+        auto loaded = ag::load_session(path, &err);
+        REQUIRE(loaded.has_value());
+        CHECK_EQ(loaded->repaired_tool_calls, results == 0 ? 2 : 1);
+        REQUIRE(loaded->messages.size() == 4);
+        CHECK_EQ(static_cast<int>(loaded->messages[2].role), static_cast<int>(ag::Role::Tool));
+        CHECK_EQ(static_cast<int>(loaded->messages[3].role), static_cast<int>(ag::Role::Tool));
+        // The completed result stays first; the missing ones follow it in call order.
+        CHECK_EQ(loaded->messages[2].tool_call_id, std::string("call_a"));
+        CHECK_EQ(loaded->messages[3].tool_call_id, std::string("call_b"));
+        CHECK_EQ(loaded->messages[3].tool_name, std::string("thermal_watch"));
+        CHECK_EQ(loaded->messages[3].content, interrupted);
+        CHECK(!loaded->messages[3].ok);
+        if (results == 0) {
+            CHECK_EQ(loaded->messages[2].content, interrupted);
+            CHECK_EQ(loaded->messages[2].tool_name, std::string("frame_stats"));
+        } else {
+            CHECK_EQ(loaded->messages[2].content, std::string(R"({"fps":60})"));
+        }
+
+        ScriptedModel model;
+        model.replies.push_back(text_reply("Carrying on."));
+        REQUIRE(model.start());
+        AgentRig rig(ws.str(), model.url());
+        ag::Agent agent(rig.cfg, rig.registry, rig.shell, rig.workspace);
+        agent.enable_sessions(sessions.sub("s"));
+        REQUIRE(agent.resume(path, &err));
+        CHECK_EQ(agent.repaired_tool_calls(), results == 0 ? 2 : 1);
+        CHECK_EQ(count_message_lines(*read_text_file(path)), count_message_lines(before));  // nothing is rewritten
+
+        Recorder rec;
+        std::atomic<bool> cancel{false};
+        const ag::RunResult res = agent.run("Where were we?", rec, &cancel);
+        CHECK(res.error.empty());
+        CHECK_EQ(res.final_text, std::string("Carrying on."));
+        CHECK(rec.tool_names.empty());  // the interrupted tools were not executed
+
+        // The request has a result for each call, right after the assistant turn and before the new prompt.
+        const std::vector<std::string> bodies = model.bodies();
+        REQUIRE(bodies.size() == 1);
+        const auto body = json::parse(bodies[0]);
+        REQUIRE(body.has_value());
+        std::vector<std::string> shape;
+        for (const json::Value& m : (*body)["messages"].as_array()) {
+            std::string item = m["role"].as_string();
+            if (item == "tool") item += ":" + m["tool_call_id"].as_string();
+            shape.push_back(item);
+        }
+        const std::vector<std::string> expected = {"system", "user", "assistant", "tool:call_a", "tool:call_b", "user"};
+        CHECK(shape == expected);
+        CHECK(contains(bodies[0], "[interrupted: tool execution did not complete"));
+
+        // The new turn was appended after the cut, and the next load repairs the same way.
+        auto reloaded = ag::load_session(path, &err);
+        REQUIRE(reloaded.has_value());
+        CHECK_EQ(reloaded->repaired_tool_calls, results == 0 ? 2 : 1);
+        CHECK_EQ(reloaded->messages.back().content, std::string("Carrying on."));
+        CHECK_EQ(reloaded->messages[3].content, interrupted);
+        CHECK_EQ(reloaded->messages[4].content, std::string("Where were we?"));
+    }
+}
+
+TEST(repair_leaves_complete_and_mid_history_turns_alone) {
+    std::vector<ag::Message> complete = sample_conversation();
+    CHECK_EQ(ag::repair_interrupted_tool_calls(complete), 0);
+    CHECK_EQ(complete.size(), sample_conversation().size());
+
+    // A turn cut earlier in the history (the user came back with a new prompt) is closed before that prompt.
+    std::vector<ag::Message> h = two_calls_cut_after(1);
+    h.push_back(user_msg("never mind"));
+    h.push_back(assistant_msg("ok", "", {make_call("call_c", "git_status", json::Value::object())}));
+    CHECK_EQ(ag::repair_interrupted_tool_calls(h), 2);
+    REQUIRE(h.size() == 7);
+    CHECK_EQ(h[3].tool_call_id, std::string("call_b"));
+    CHECK_EQ(static_cast<int>(h[4].role), static_cast<int>(ag::Role::User));
+    CHECK_EQ(h[6].tool_call_id, std::string("call_c"));
+    CHECK_EQ(ag::repair_interrupted_tool_calls(h), 0);  // idempotent
+}
+
+// ---- Sledge's own config stays out of the prompt and the diffs ----------------------------------------------------
+
+namespace {
+
+constexpr const char* kDummyKey = "sk-dummy-0123456789-do-not-leak";
+
+// A config file holding a dummy key, and a workspace that treats it as private.
+struct SecretRig {
+    Scratch cfg_dir;
+    std::string cfg_path;
+    explicit SecretRig(const std::string& tag) : cfg_dir("secret-" + tag) {
+        cfg_dir.write("config.json", std::string(R"({"llm":{"api_key":")") + kDummyKey + "\"}}\n");
+        cfg_path = cfg_dir.sub("config.json");
+    }
+    tools::Workspace workspace(const std::string& root) const { return tools::Workspace(root, false, {cfg_path}); }
+};
+
+}  // namespace
+
+TEST(project_context_skips_links_to_the_private_config) {
+    SecretRig secret("ctx");
+    Scratch ws("secret-ctx-ws"), home("secret-ctx-home");
+    const tools::Workspace guard = secret.workspace(ws.str());
+    fs::create_symlink(secret.cfg_path, fs::path(ws.str()) / "AGENTS.md");
+    fs::create_hard_link(secret.cfg_path, fs::path(ws.str()) / "SLEDGE.md");
+    fs::create_directories(fs::path(home.str()) / ".sledge");
+    fs::create_symlink(secret.cfg_path, fs::path(home.str()) / ".sledge" / "AGENTS.md");
+
+    // Without the guard the key would go straight into the prompt.
+    const ag::ProjectContext open = ag::load_project_context(ws.str(), home.str());
+    REQUIRE(open.files.size() >= 1);
+    CHECK(contains(open.files[0].text, kDummyKey));
+
+    const ag::ProjectContext ctx = ag::load_project_context(ws.str(), home.str(), &guard);
+    CHECK(ctx.files.empty());
+    CHECK(!contains(ag::build_system_prompt(ag::PromptContext{"dev", "user", ws.str(), "", ctx, {}}), kDummyKey));
+
+    // An ordinary file next to them still loads.
+    home.write(".sledge/SLEDGE.md", "Be brief.\n");
+    const ag::ProjectContext mixed = ag::load_project_context(ws.str(), home.str(), &guard);
+    REQUIRE(mixed.files.size() == 1);
+    CHECK_EQ(mixed.files[0].text, std::string("Be brief."));
+
+    // The agent passes its own workspace's guard.
+    const ScopedEnv h("HOME", home.str());
+    AgentRig rig(ws.str());
+    rig.workspace = secret.workspace(ws.str());
+    ag::Agent agent(rig.cfg, rig.registry, rig.shell, rig.workspace);
+    CHECK(!contains(agent.system_prompt(), kDummyKey));
+    CHECK(contains(agent.system_prompt(), "Be brief."));
+}
+
+TEST(git_diff_leaves_out_the_private_config) {
+    if (which("git").empty()) return;
+    SecretRig secret("git");
+    Scratch root("secret-git");
+    const ScopedEnv ceiling("GIT_CEILING_DIRECTORIES", fs::path(root.str()).parent_path().string());
+    const auto git = [&](std::vector<std::string> args) {
+        std::vector<std::string> argv = {"git", "-C", root.str(), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                                         "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"};
+        argv.insert(argv.end(), args.begin(), args.end());
+        proc::Options o;
+        o.timeout_ms = 20000;
+        return proc::run(argv, o).ok();
+    };
+    REQUIRE(git({"init", "-q"}));
+    root.write("a.txt", "old\n");
+    fs::create_hard_link(secret.cfg_path, fs::path(root.str()) / "linked.json");
+    fs::create_symlink(secret.cfg_path, fs::path(root.str()) / "sym.json");
+    REQUIRE(git({"add", "."}));
+    REQUIRE(git({"commit", "-q", "-m", "initial"}));
+
+    // The config changes in place (the hard link follows) and so does an ordinary file.
+    std::ofstream(secret.cfg_path, std::ios::binary | std::ios::trunc) << R"({"llm":{"api_key":"sk-dummy-CHANGED-key"}})" << "\n";
+    root.write("a.txt", "new\n");
+
+    const tools::Workspace plain(root.str());
+    tools::GitDiffOptions opt;
+    CHECK(contains(tools::git_diff(plain, opt)["diff"].as_string(), "sk-dummy-CHANGED-key"));  // the leak the guard closes
+
+    const tools::Workspace ws = secret.workspace(root.str());
+    const auto check = [&](const tools::GitDiffOptions& o, bool expect_a) {
+        const json::Value d = tools::git_diff(ws, o);
+        CHECK(!d.contains("error"));
+        const std::string text = d.dump();
+        CHECK(!contains(text, "sk-dummy"));
+        CHECK(!contains(text, "linked.json"));
+        CHECK(!contains(text, "CHANGED"));
+        if (expect_a) CHECK(contains(d["diff"].as_string(), "+new"));
+        CHECK(contains(d["note"].as_string(), "config"));
+    };
+    check(opt, true);
+    opt.path = ".";
+    check(opt, true);
+    opt.stat = true;
+    check(opt, false);
+    CHECK(contains(tools::git_diff(ws, opt)["diff"].as_string(), "a.txt"));
+    opt.stat = false;
+    opt.path = "";
+    opt.revision = "HEAD";
+    check(opt, true);
+    REQUIRE(git({"add", "."}));
+    opt.revision = "";
+    opt.staged = true;
+    check(opt, true);
+    // Asking for the file itself is refused outright.
+    opt.path = "linked.json";
+    CHECK(tools::git_diff(ws, opt).contains("error"));
+
+    // With nothing but the config changed, the diff is empty rather than missing the note.
+    REQUIRE(git({"commit", "-q", "-m", "second"}));
+    std::ofstream(secret.cfg_path, std::ios::binary | std::ios::trunc) << R"({"llm":{"api_key":"sk-dummy-AGAIN"}})" << "\n";
+    tools::GitDiffOptions plain_opt;
+    const json::Value only = tools::git_diff(ws, plain_opt);
+    CHECK(only["empty"].as_bool());
+    CHECK(!contains(only.dump(), "sk-dummy"));
+}
+
+// ---- skills and prompt templates ---------------------------------------------------------------------------------
+
+TEST(skills_are_discovered_listed_and_readable) {
+    Scratch ws("skills-ws"), home("skills-home");
+    home.write(".sledge/skills/vulkan-debug/SKILL.md",
+               "---\nname: vulkan-debug\ndescription: \"Debug Vulkan validation errors\"\n---\n# Vulkan\nEnable the layers.\n");
+    home.write(".sledge/skills/shared/SKILL.md", "---\nname: shared\ndescription: global copy\n---\nglobal body\n");
+    ws.write(".sledge/skills/shared/SKILL.md", "---\nname: shared\ndescription: workspace copy\n---\nworkspace body\n");
+    ws.write(".sledge/skills/no-front/SKILL.md", "# Plain skill\n\nNo frontmatter here.\n");
+    ws.write(".sledge/skills/bad name!/SKILL.md", "---\nname: bad name!\ndescription: rejected\n---\nx\n");
+    ws.write(".sledge/skills/empty-dir/readme.txt", "not a skill\n");
+
+    const tools::Workspace guard(ws.str());
+    const std::vector<tools::Skill> skills = tools::discover_skills(ws.str(), home.str(), &guard);
+    REQUIRE(skills.size() == 3);
+    CHECK_EQ(skills[0].name, std::string("no-front"));
+    CHECK_EQ(skills[0].description, std::string("Plain skill"));  // falls back to the first line of text
+    CHECK_EQ(skills[1].name, std::string("shared"));
+    CHECK_EQ(skills[1].description, std::string("workspace copy"));  // the workspace wins
+    CHECK(!skills[1].global);
+    CHECK_EQ(skills[2].name, std::string("vulkan-debug"));
+    CHECK_EQ(skills[2].description, std::string("Debug Vulkan validation errors"));
+    CHECK(skills[2].global);
+
+    // The catalog is in the system prompt; the bodies are not.
+    ag::PromptContext pc{"dev", "user", ws.str(), "", ag::ProjectContext(), skills};
+    const std::string prompt = ag::build_system_prompt(pc);
+    CHECK(contains(prompt, "<skills>\n- no-front: Plain skill\n- shared: workspace copy\n- vulkan-debug: Debug Vulkan validation errors\n</skills>"));
+    CHECK(contains(prompt, "read_skill"));
+    CHECK(!contains(prompt, "Enable the layers."));
+    pc.skills.clear();
+    CHECK(!contains(ag::build_system_prompt(pc), "<skills>"));
+
+    // read_skill through the registry (the home directory comes from $HOME).
+    const ScopedEnv h("HOME", home.str());
+    const tools::ToolRegistry reg = tools::build_default_registry();
+    REQUIRE(reg.find("read_skill") != nullptr);
+    CHECK(reg.approval_reason("read_skill", json::obj({{"name", "shared"}})).empty());
+    DeviceShell shell;
+    tools::ToolEnv env{shell, guard, nullptr, nullptr};
+    tools::ToolResult r = reg.call("read_skill", json::obj({{"name", "vulkan-debug"}}), env);
+    CHECK(r.ok);
+    CHECK_EQ(r.data["name"].as_string(), std::string("vulkan-debug"));
+    CHECK(contains(r.data["content"].as_string(), "Enable the layers."));
+    CHECK_EQ(r.data["path"].as_string(), home.sub(".sledge/skills/vulkan-debug/SKILL.md"));
+    CHECK_EQ(r.data["dir"].as_string(), home.sub(".sledge/skills/vulkan-debug"));
+    r = reg.call("read_skill", json::obj({{"name", "SHARED"}}), env);
+    CHECK(r.ok);
+    CHECK(contains(r.data["content"].as_string(), "workspace body"));
+    r = reg.call("read_skill", json::obj({{"name", "missing"}}), env);
+    CHECK(!r.ok);
+    CHECK(contains(r.data["error"].as_string(), "available: no-front, shared, vulkan-debug"));
+    r = reg.call("read_skill", json::Value::object(), env);
+    CHECK(r.ok);
+    CHECK_EQ(r.data["skills"].size(), size_t(3));
+
+    // The agent lists them in its prompt.
+    AgentRig rig(ws.str());
+    ag::Agent agent(rig.cfg, rig.registry, rig.shell, rig.workspace);
+    CHECK_EQ(agent.skills().size(), size_t(3));
+    CHECK(contains(agent.system_prompt(), "- vulkan-debug: Debug Vulkan validation errors"));
+}
+
+TEST(prompt_templates_are_discovered_and_expanded) {
+    Scratch ws("prompts-ws"), home("prompts-home");
+    home.write(".sledge/prompts/review.md", "---\ndescription: Review a change\n---\nReview $ARGUMENTS for jank. Be specific about $ARGUMENTS.\n");
+    home.write(".sledge/prompts/frames.md", "Check frame pacing of the foreground app.\n");
+    ws.write(".sledge/prompts/frames.md", "# Frames\nMeasure frame pacing in this workspace's game.\n");
+    ws.write(".sledge/prompts/notes.txt", "not markdown\n");
+    ws.write(".sledge/prompts/empty.md", "  \n");
+
+    const tools::Workspace guard(ws.str());
+    const std::vector<tools::PromptTemplate> prompts = tools::discover_prompts(ws.str(), home.str(), &guard);
+    REQUIRE(prompts.size() == 2);
+    CHECK_EQ(prompts[0].name, std::string("frames"));
+    CHECK(!prompts[0].global);  // the workspace copy wins
+    CHECK_EQ(prompts[0].description, std::string("Frames"));
+    CHECK_EQ(prompts[1].name, std::string("review"));
+    CHECK(prompts[1].global);
+    CHECK_EQ(prompts[1].description, std::string("Review a change"));
+    CHECK(!contains(prompts[1].body, "description:"));
+
+    CHECK_EQ(tools::expand_prompt_template(prompts[1], "the menu scene"),
+             std::string("Review the menu scene for jank. Be specific about the menu scene."));
+    CHECK_EQ(tools::expand_prompt_template(prompts[0], ""), prompts[0].body);
+    CHECK_EQ(tools::expand_prompt_template(prompts[0], "  at 120 Hz "), prompts[0].body + "\n\nat 120 Hz");
+
+    CHECK_EQ(tools::frontmatter_value("---\nname: 'x y'\n---\nbody", "name"), std::string("x y"));
+    CHECK(tools::frontmatter_value("no front\nname: x\n", "name").empty());
+}
+
+TEST(skills_and_prompts_reject_links_to_the_private_config) {
+    SecretRig secret("skills");
+    Scratch ws("secret-skills-ws"), home("secret-skills-home");
+    const tools::Workspace guard = secret.workspace(ws.str());
+
+    fs::create_directories(fs::path(ws.str()) / ".sledge/skills/linked");
+    fs::create_symlink(secret.cfg_path, fs::path(ws.str()) / ".sledge/skills/linked/SKILL.md");
+    fs::create_directories(fs::path(home.str()) / ".sledge/skills/hard");
+    fs::create_hard_link(secret.cfg_path, fs::path(home.str()) / ".sledge/skills/hard/SKILL.md");
+    fs::create_directories(fs::path(ws.str()) / ".sledge/prompts");
+    fs::create_symlink(secret.cfg_path, fs::path(ws.str()) / ".sledge/prompts/leak.md");
+    fs::create_directories(fs::path(home.str()) / ".sledge/prompts");
+    fs::create_hard_link(secret.cfg_path, fs::path(home.str()) / ".sledge/prompts/leak2.md");
+    ws.write(".sledge/skills/fine/SKILL.md", "---\nname: fine\ndescription: ok\n---\nbody\n");
+    ws.write(".sledge/prompts/fine.md", "hello\n");
+
+    // Without the guard they are ordinary files: the check is what keeps the key out.
+    CHECK_EQ(tools::discover_skills(ws.str(), home.str(), nullptr).size(), size_t(3));
+    CHECK_EQ(tools::discover_prompts(ws.str(), home.str(), nullptr).size(), size_t(3));
+
+    const std::vector<tools::Skill> skills = tools::discover_skills(ws.str(), home.str(), &guard);
+    REQUIRE(skills.size() == 1);
+    CHECK_EQ(skills[0].name, std::string("fine"));
+    const std::vector<tools::PromptTemplate> prompts = tools::discover_prompts(ws.str(), home.str(), &guard);
+    REQUIRE(prompts.size() == 1);
+    CHECK_EQ(prompts[0].name, std::string("fine"));
+
+    // A skill that becomes a link after discovery is refused at read time, too.
+    const tools::Skill fine = skills[0];
+    fs::remove(fine.path);
+    fs::create_symlink(secret.cfg_path, fine.path);
+    bool truncated = false;
+    std::string err;
+    CHECK(tools::read_skill_text(fine, &guard, 64 * 1024, &truncated, &err).empty());
+    CHECK(!err.empty());
+
+    const ScopedEnv h("HOME", home.str());
+    const tools::ToolRegistry reg = tools::build_default_registry();
+    DeviceShell shell;
+    tools::ToolEnv env{shell, guard, nullptr, nullptr};
+    for (const char* name : {"linked", "hard", "fine"}) {
+        const tools::ToolResult r = reg.call("read_skill", json::obj({{"name", name}}), env);
+        CHECK(!r.ok);
+        CHECK(!contains(r.data.dump(), "sk-dummy"));
+    }
+    AgentRig rig(ws.str());
+    rig.workspace = secret.workspace(ws.str());
+    ag::Agent agent(rig.cfg, rig.registry, rig.shell, rig.workspace);
+    CHECK(!contains(agent.system_prompt(), kDummyKey));
+}
 
 // ---- dashboard -------------------------------------------------------------------------------------------------
 

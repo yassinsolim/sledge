@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <random>
 
 #include <fcntl.h>
@@ -329,6 +330,36 @@ bool SessionFile::write_model(const std::string& provider, const std::string& mo
 
 // ---- reading --------------------------------------------------------------------------
 
+int repair_interrupted_tool_calls(std::vector<Message>& messages) {
+    int added = 0;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        if (messages[i].role != Role::Assistant || messages[i].tool_calls.empty()) continue;
+        size_t end = i + 1;  // one past the results that follow this assistant turn
+        while (end < messages.size() && messages[end].role == Role::Tool) ++end;
+        std::vector<Message> missing;
+        for (const ToolCall& call : messages[i].tool_calls) {
+            bool answered = false;
+            for (size_t j = i + 1; j < end && !answered; ++j) answered = messages[j].tool_call_id == call.id;
+            if (answered) continue;
+            Message m;
+            m.role = Role::Tool;
+            m.tool_call_id = call.id;
+            m.tool_name = call.name;
+            m.content = kInterruptedToolResult;
+            m.summary = "interrupted";
+            m.ok = false;
+            missing.push_back(std::move(m));
+        }
+        if (missing.empty()) continue;
+        added += static_cast<int>(missing.size());
+        const size_t count = missing.size();
+        messages.insert(messages.begin() + static_cast<std::ptrdiff_t>(end), std::make_move_iterator(missing.begin()),
+                        std::make_move_iterator(missing.end()));
+        i = end + count - 1;
+    }
+    return added;
+}
+
 std::optional<LoadedSession> load_session(const std::string& path, std::string* error) {
     LoadedSession out;
     bool have_header = false;
@@ -364,6 +395,7 @@ std::optional<LoadedSession> load_session(const std::string& path, std::string* 
         if (error) *error = path + " is not a Sledge session (no header line)";
         return std::nullopt;
     }
+    out.repaired_tool_calls = repair_interrupted_tool_calls(out.messages);
     return out;
 }
 

@@ -9,6 +9,7 @@
 #include "tools/frame_stats.hpp"
 #include "tools/logcat_inspect.hpp"
 #include "tools/perfetto_capture.hpp"
+#include "tools/skills.hpp"
 #include "tools/thermal_watch.hpp"
 
 namespace sledge::tools {
@@ -464,6 +465,44 @@ ToolRegistry build_default_registry() {
                      }
                  }
                  return s;
+             },
+             {}});
+
+    reg.add({"read_skill",
+             "Load a skill: written instructions for a particular job, from ~/.sledge/skills/<name>/SKILL.md or "
+             "<workspace>/.sledge/skills/<name>/SKILL.md. The system prompt lists the available skills; call this with "
+             "a name before starting a task that matches one. Without a name it lists them.",
+             schema(json::obj({{"name", prop("string", "Skill name as listed in the system prompt")}})),
+             [](const json::Value& a, ToolEnv& env) {
+                 const std::vector<Skill> skills = discover_skills(env.workspace.root(), home_dir(), &env.workspace);
+                 json::Value list = json::Value::array();
+                 for (const Skill& s : skills) {
+                     list.push_back(json::obj({{"name", s.name}, {"description", s.description}}));
+                 }
+                 const std::string name(trim(str(a, "name")));
+                 if (name.empty()) return json::obj({{"skills", std::move(list)}});
+                 for (const Skill& s : skills) {
+                     if (to_lower(s.name) != to_lower(name)) continue;
+                     bool truncated = false;
+                     std::string err;
+                     std::string text = read_skill_text(s, &env.workspace, 64u << 10, &truncated, &err);
+                     if (!err.empty()) return json::obj({{"error", err}});
+                     json::Value out = json::obj({{"name", s.name},
+                                                  {"path", s.path},
+                                                  {"dir", s.path.substr(0, s.path.size() - std::string("/SKILL.md").size())},
+                                                  {"content", std::move(text)}});
+                     if (truncated) out.set("truncated", true);
+                     return out;
+                 }
+                 std::string names;
+                 for (const Skill& s : skills) names += (names.empty() ? "" : ", ") + s.name;
+                 return json::obj({{"error", "no skill named '" + name + "'" +
+                                                 (names.empty() ? std::string(" (none are installed)") : "; available: " + names)}});
+             },
+             [](const json::Value& r) {
+                 if (r.contains("error")) return "error: " + r.get("error").as_string();
+                 if (r.contains("skills")) return strf("%zu skill(s)", r.get("skills").size());
+                 return "skill " + r.get("name").as_string() + strf(" (%zu bytes)", r.get("content").as_string().size());
              },
              {}});
 

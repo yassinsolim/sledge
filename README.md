@@ -175,6 +175,9 @@ Global options: `--privilege`, `--profile`, `--provider`, `--api-url`, `--model`
 | `/save <path>` | write the conversation as JSONL |
 | `/export <path.md>` | write a Markdown transcript: prompts, thinking in collapsed blocks, tool calls with their summaries, the todo list |
 | `/compact` | shrink the context now and report characters and messages before and after |
+| `/skills` | list the skills the model can load with `read_skill` |
+| `/prompts` | list prompt templates |
+| `/prompt <name> [args]` | run a prompt template as your message (`/<name> [args]` works too when no built-in command has that name) |
 | `/undo` | remove the last prompt and everything after it; the todo list goes back with it |
 | `/thinking [on\|off]` | show the model's thinking, or fold it into a one-line summary |
 | `/reasoning [low\|medium\|high\|xhigh]` | show or set the reasoning effort (`off` returns to the model's default) |
@@ -221,7 +224,15 @@ sledge chat --no-session         # do not save this conversation
 
 ### Project instructions
 
-Sledge reads `AGENTS.md` and `SLEDGE.md` from the workspace root, and the same names from `~/.sledge/`, and adds them to the system prompt under a `Project context` heading. The global files come first, so the project has the last word. Together they are capped at 16 KiB: a longer file is cut at a line boundary with a note, and files that no longer fit are left out. A file that is reachable under both names (a symlink) is loaded once. `/status` lists what was loaded, and `chat` names the files when it starts.
+Sledge reads `AGENTS.md` and `SLEDGE.md` from the workspace root, and the same names from `~/.sledge/`, and adds them to the system prompt under a `Project context` heading. The global files come first, so the project has the last word. Together they are capped at 16 KiB: a longer file is cut at a line boundary with a note, and files that no longer fit are left out. A file that is reachable under both names (a symlink) is loaded once. `/status` lists what was loaded, and `chat` names the files when it starts. Sledge's own config file, which holds API keys, is never loaded this way, not even through a symlink or hard link named `AGENTS.md`; `git_diff` leaves it out of diffs for the same reason.
+
+### Skills and prompt templates
+
+`~/.sledge/skills/<name>/SKILL.md` and `<workspace>/.sledge/skills/<name>/SKILL.md` are skills: Markdown with `name:` and `description:` frontmatter. The system prompt lists them in a compact `<skills>` catalog (name and one line), and the model loads one with the `read_skill` tool when a task matches. A workspace skill replaces a global one of the same name; `/skills` lists them.
+
+`~/.sledge/prompts/<name>.md` and `<workspace>/.sledge/prompts/<name>.md` are prompt templates (optional `description:` frontmatter). `/prompt <name> [args]`, or just `/<name> [args]`, sends the template as your message with `$ARGUMENTS` replaced by the arguments, or the arguments appended when the template has no `$ARGUMENTS`. Both kinds skip Sledge's private config file, links to it included.
+
+A resumed session whose last turn was cut off mid tool call (the process was killed) gets an `[interrupted: ...]` result for every call that has none, so the next request is valid; the tools are not run again.
 
 ### The checklist
 
@@ -333,7 +344,7 @@ scripts/deploy-adb.sh --build --tests       # the same tests on the device
 - `test_json`: parser and serializer round trips, escapes and UTF-8, number formats, malformed input, depth limits.
 - `test_parsers`: gfxinfo framestats and SurfaceFlinger latency parsing with percentile and jank math, thermal zones and throttling detection, logcat crash, ANR and graphics error extraction, OpenAI and Anthropic request building, Qwen XML and OpenAI JSON tool-call parsing, config handling and the workspace tools.
 - `test_net`: HTTP client and server, chunked encoding, Server-Sent Events, cancellation and timeouts, subprocesses, and the agent loop end to end against a scripted model server.
-- `test_omp_features`: Muse Glimmer `<atem:function_calls>` parsing (scalars, multi-line strings, JSON arrays and objects, XML entities, damaged and split calls), `reasoning_effort` in config and requests, session JSONL save, load, undo, listing and lookup, `AGENTS.md` discovery and the 16 KiB cap, `glob_files`, `read_file` ranges, `git_status` and `git_diff` in a real repository, `todo_list` state transitions, `/compact` and `/undo` on a resumed conversation, and the agent loop against a scripted model that streams `reasoning_content` and writes Muse-style calls.
+- `test_omp_features`: Muse Glimmer `<atem:function_calls>` parsing (scalars, multi-line strings, JSON arrays and objects, XML entities, damaged and split calls), `reasoning_effort` in config and requests, session JSONL save, load, undo, listing and lookup, `AGENTS.md` discovery and the 16 KiB cap, skills and prompt templates, interrupted tool-call repair on resume, the private-config guard for context files, skills, prompts and `git_diff`, `glob_files`, `read_file` ranges, `git_status` and `git_diff` in a real repository, `todo_list` state transitions, `/compact` and `/undo` on a resumed conversation, and the agent loop against a scripted model that streams `reasoning_content` and writes Muse-style calls.
 
 ## Project layout
 

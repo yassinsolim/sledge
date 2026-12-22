@@ -554,28 +554,67 @@ json::Value git_status(const Workspace& ws, const std::atomic<bool>* cancel) {
     return parse_git_status(r.out);
 }
 
+// Files the diff would show that are one of the workspace's private files (Sledge's config, which can hold API
+// keys), as git pathspecs relative to the repository root. `scan` is the diff's own revision selection.
+// Returns false, with `err` set, when git could not list the changed files.
+bool private_diff_pathspecs(const Workspace& ws, const std::vector<std::string>& scan, const std::atomic<bool>* cancel,
+                            std::vector<std::string>* pathspecs, json::Value* err) {
+    if (!ws.has_private_files()) return true;
+    std::vector<std::string> list_args = {"diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv"};
+    list_args.insert(list_args.end(), scan.begin(), scan.end());
+    const proc::Result changed = run_git(ws, list_args, cancel, 4u << 20);
+    if (!changed.ok()) {
+        *err = git_failure(changed);
+        return false;
+    }
+    if (changed.out.empty()) return true;
+    const proc::Result top = run_git(ws, {"rev-parse", "--show-toplevel"}, cancel, 64u << 10);
+    if (!top.ok()) {
+        *err = git_failure(top);
+        return false;
+    }
+    const std::string toplevel(trim(top.out));
+    for (std::string_view name : split(changed.out, '\0', true)) {
+        if (name.empty()) continue;
+        if (ws.is_private(path_join(toplevel, name))) pathspecs->push_back(":(top,literal,exclude)" + std::string(name));
+    }
+    return true;
+}
+
 json::Value git_diff(const Workspace& ws, const GitDiffOptions& opt) {
     if (which("git").empty()) return error(kGitMissing);
     std::vector<std::string> args = {"diff", "--no-ext-diff", "--no-textconv", "--no-color"};
-    if (opt.staged) args.emplace_back("--cached");
-    if (opt.stat) args.emplace_back("--stat");
+    std::vector<std::string> selection;  // which changes, shared with the private-file scan
+    if (opt.staged) selection.emplace_back("--cached");
     if (!opt.revision.empty()) {
         if (!valid_revision(opt.revision)) {
             return error("revision may only use letters, digits and _./~^@{}:+,- (and must not start with '-'): " +
                          opt.revision);
         }
-        args.push_back(opt.revision);
+        selection.push_back(opt.revision);
     }
+    std::string pathspec;
     if (!opt.path.empty()) {
         std::string err;
         if (!ws.resolve(opt.path, false, &err)) return error(err);
+        pathspec = opt.path;
+    }
+    std::vector<std::string> excluded;
+    json::Value scan_error;
+    if (!private_diff_pathspecs(ws, selection, opt.cancel, &excluded, &scan_error)) return scan_error;
+    if (opt.stat) args.emplace_back("--stat");
+    if (!excluded.empty()) args.emplace_back("--no-renames");  // a rename must not show the private file as its source
+    args.insert(args.end(), selection.begin(), selection.end());
+    if (!pathspec.empty() || !excluded.empty()) {
         args.emplace_back("--");
-        args.push_back(opt.path);
+        args.push_back(pathspec.empty() ? std::string(":(top)") : pathspec);
+        args.insert(args.end(), excluded.begin(), excluded.end());
     }
     const proc::Result r = run_git(ws, args, opt.cancel, kGitDiffBytes);
     if (!r.ok()) return git_failure(r);
     json::Value out = json::obj({{"diff", sanitize_utf8(r.out)}, {"empty", trim(r.out).empty()}});
     if (r.truncated) out.set("truncated", true);
+    if (!excluded.empty()) out.set("note", "left out Sledge's config file (it can hold API keys)");
     return out;
 }
 

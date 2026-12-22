@@ -45,6 +45,7 @@ add_library(sledge_core STATIC
   src/tools/perfetto_capture.cpp
   src/tools/logcat_inspect.cpp
   src/tools/workspace.cpp
+  src/tools/skills.cpp
   src/tools/todo.cpp
   src/tools/registry.cpp
   src/agent/config.cpp

@@ -6,6 +6,8 @@
 #include <vector>
 
 #include "agent/config.hpp"
+#include "tools/skills.hpp"
+#include "tools/workspace.hpp"
 
 namespace sledge::agent {
 
@@ -29,8 +31,10 @@ struct ProjectContext {
 
 // Reads AGENTS.md and SLEDGE.md from the workspace root and from ~/.sledge (`home` is the directory that holds
 // `.sledge`), within kProjectContextBytes in total; the workspace gets the budget first. A file that is reachable
-// under both names (a symlink) is loaded once.
-ProjectContext load_project_context(const std::string& workspace_root, const std::string& home);
+// under both names (a symlink) is loaded once. A file that is one of `guard`'s private files (Sledge's config with
+// the API keys), also through a symlink or hard link, is skipped.
+ProjectContext load_project_context(const std::string& workspace_root, const std::string& home,
+                                    const tools::Workspace* guard = nullptr);
 
 struct PromptContext {
     std::string device;     // "AYN Thor, SM8550, Android 13"
@@ -38,6 +42,7 @@ struct PromptContext {
     std::string workspace;
     std::string extra;      // user additions from the config
     ProjectContext project;
+    std::vector<tools::Skill> skills;  // listed in the prompt; the model loads one with read_skill
 };
 
 std::string build_system_prompt(const PromptContext& ctx);

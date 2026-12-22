@@ -77,14 +77,19 @@ Agent::Agent(Config cfg, const tools::ToolRegistry& registry, const DeviceShell&
     : cfg_(std::move(cfg)), registry_(registry), shell_(shell), workspace_(workspace), client_(cfg_.llm) {}
 
 const ProjectContext& Agent::project_context() const {
-    if (!context_) context_ = load_project_context(workspace_.root(), home_dir());
+    if (!context_) context_ = load_project_context(workspace_.root(), home_dir(), &workspace_);
     return *context_;
+}
+
+const std::vector<tools::Skill>& Agent::skills() const {
+    if (!skills_) skills_ = tools::discover_skills(workspace_.root(), home_dir(), &workspace_);
+    return *skills_;
 }
 
 std::string Agent::system_prompt() const {
     if (device_line_.empty()) device_line_ = tools::device_summary(shell_);
     return build_system_prompt(PromptContext{device_line_, describe_privilege(cfg_.shell), workspace_.root(),
-                                             cfg_.system_prompt_extra, project_context()});
+                                             cfg_.system_prompt_extra, project_context(), skills()});
 }
 
 void Agent::ensure_system_prompt() {
@@ -100,6 +105,8 @@ void Agent::clear() {
     history_.clear();
     todos_.clear();
     context_.reset();
+    skills_.reset();
+    repaired_tool_calls_ = 0;
     last_prompt_tokens_ = -1;
     last_completion_tokens_ = -1;
     new_session();
@@ -220,6 +227,8 @@ bool Agent::resume(const std::string& path, std::string* error) {
     session_ = std::move(file);
     persist_warned_ = false;
     context_.reset();
+    skills_.reset();
+    repaired_tool_calls_ = loaded->repaired_tool_calls;
     last_prompt_tokens_ = -1;
     last_completion_tokens_ = -1;
     if (sessions_enabled()) {

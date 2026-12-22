@@ -30,6 +30,7 @@ public:
     // True when `path` is one of the private files, also through a symlink or
     // hard link, or would create one.
     bool is_private(const std::string& path) const;
+    bool has_private_files() const { return !private_files_.empty(); }
 
     json::Value read_file(std::string_view path, int64_t start_line, int64_t max_lines) const;
     json::Value write_file(std::string_view path, std::string_view content) const;

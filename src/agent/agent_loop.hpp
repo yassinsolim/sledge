@@ -89,6 +89,10 @@ public:
     std::string system_prompt() const;
     // AGENTS.md / SLEDGE.md as loaded for this conversation.
     const ProjectContext& project_context() const;
+    // The skills listed in the system prompt (~/.sledge/skills and <workspace>/.sledge/skills).
+    const std::vector<tools::Skill>& skills() const;
+    // Tool calls without a result that the last resume() closed with an "[interrupted ...]" result.
+    int repaired_tool_calls() const { return repaired_tool_calls_; }
 
     // ---- history operations
     // Trims old tool output and drops the oldest exchanges until the context fits in half the budget.
@@ -135,6 +139,8 @@ private:
     tools::TodoList todos_;
     mutable std::string device_line_;
     mutable std::optional<ProjectContext> context_;
+    mutable std::optional<std::vector<tools::Skill>> skills_;
+    int repaired_tool_calls_ = 0;
 
     std::string sessions_dir_;
     std::string session_id_;
