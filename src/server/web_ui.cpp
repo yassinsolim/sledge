@@ -511,7 +511,7 @@ int run_web_ui(const Config& cfg, const DeviceShell& shell, const tools::ToolReg
         if (!guard(st, req, w, false)) return;
         const std::string dir = sessions_dir_of(st);
         json::Value list = json::Value::array();
-        for (const agent::SessionSummary& s : agent::list_sessions(dir)) list.push_back(agent::session_json(s));
+        for (const agent::SessionSummary& s : agent::list_sessions(dir, &st.workspace)) list.push_back(agent::session_json(s));
         std::string current;
         {
             std::lock_guard<std::mutex> lock(st.chat.state_mutex);

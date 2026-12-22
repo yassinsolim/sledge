@@ -19,13 +19,6 @@ size_t history_size(const std::vector<Message>& history) {
     return total;
 }
 
-// The session id of a file that has no id in its header: its name without the extension.
-std::string id_from_path(const std::string& path) {
-    std::string name = path.substr(path.find_last_of('/') == std::string::npos ? 0 : path.find_last_of('/') + 1);
-    if (name.size() > 6 && name.compare(name.size() - 6, 6, ".jsonl") == 0) name.resize(name.size() - 6);
-    return name;
-}
-
 }  // namespace
 
 CompactionStats compact_history(std::vector<Message>& history, size_t budget_chars, bool trim_all_old_tool_output) {
@@ -172,6 +165,9 @@ void Agent::restore_todos() {
 void Agent::new_session() {
     session_.reset();
     persist_warned_ = false;
+    parent_session_.clear();
+    branch_point_ = 0;
+    branch_label_.clear();
     if (sessions_dir_.empty()) {
         session_id_.clear();
         session_created_.clear();
@@ -196,6 +192,9 @@ SessionMeta Agent::session_meta() const {
     m.provider = cfg_.llm.provider;
     m.model = cfg_.llm.model;
     m.sledge = SLEDGE_VERSION;
+    m.parent_session = parent_session_;
+    m.branch_point = branch_point_;
+    m.label = branch_label_;
     return m;
 }
 
@@ -216,6 +215,11 @@ void Agent::persist(const Message& m, AgentObserver* observer) {
 }
 
 bool Agent::resume(const std::string& path, std::string* error) {
+    // The session file is appended to from here on: never the config with the API keys, whatever it is linked as.
+    if (workspace_.is_private(path)) {
+        if (error) *error = path + " is Sledge's private config file, not a session";
+        return false;
+    }
     auto loaded = load_session(path, error);
     if (!loaded) return false;
     std::unique_ptr<SessionFile> file;
@@ -232,14 +236,59 @@ bool Agent::resume(const std::string& path, std::string* error) {
     last_prompt_tokens_ = -1;
     last_completion_tokens_ = -1;
     if (sessions_enabled()) {
-        session_id_ = loaded->meta.id.empty() ? id_from_path(path) : loaded->meta.id;
+        session_id_ = loaded->meta.id.empty() ? session_id_from_path(path) : loaded->meta.id;
         session_created_ = loaded->meta.created;
+        parent_session_ = loaded->meta.parent_session;
+        branch_point_ = loaded->meta.branch_point;
+        branch_label_ = loaded->meta.label;
     }
     restore_todos();
     if (session_ && (loaded->meta.provider != cfg_.llm.provider || loaded->meta.model != cfg_.llm.model)) {
         session_->write_model(cfg_.llm.provider, cfg_.llm.model, cfg_.llm.reasoning_effort);
     }
     return true;
+}
+
+BranchResult Agent::branch(const std::string& label, int exchange_index) {
+    BranchResult r;
+    if (!sessions_enabled()) {
+        r.error = "branching needs saved sessions (they are off: --no-session or save_sessions: false)";
+        return r;
+    }
+    if (!session_) {
+        r.error = "nothing to branch yet: this conversation has no saved turns";
+        return r;
+    }
+    SessionMeta child = session_meta();
+    child.label = label;
+    std::string err;
+    auto forked = fork_session(sessions_dir_, session_->path(), child, exchange_index, &err, &workspace_);
+    if (!forked) {
+        r.error = err;
+        return r;
+    }
+    history_ = std::move(forked->messages);
+    session_ = std::move(forked->file);
+    session_id_ = forked->meta.id;
+    session_created_ = forked->meta.created;
+    parent_session_ = forked->meta.parent_session;
+    branch_point_ = forked->meta.branch_point;
+    branch_label_ = forked->meta.label;
+    persist_warned_ = false;
+    context_.reset();
+    skills_.reset();
+    repaired_tool_calls_ = 0;
+    last_prompt_tokens_ = -1;
+    last_completion_tokens_ = -1;
+    restore_todos();
+    r.ok = true;
+    r.session_id = session_id_;
+    r.parent_id = parent_session_;
+    r.label = branch_label_;
+    r.branch_point = branch_point_;
+    r.parent_turns = forked->parent_turns;
+    r.messages = history_.size();
+    return r;
 }
 
 std::vector<Message> Agent::full_transcript() const {
@@ -335,24 +384,33 @@ RunResult Agent::run(const std::string& user_message, AgentObserver& observer, c
             }
             ++res.tool_calls;
             tools::ToolResult tr;
+            tools::ToolEnv env{shell_, workspace_, cancel, &todos_};
+            bool ran = false;
             observer.on_tool_start(call);
             if (!call.error.empty()) {
                 tr.ok = false;
                 tr.data = json::obj({{"error", call.error + ". Repeat the call with a valid JSON object as arguments."}});
                 tr.summary = "invalid arguments: " + call.error;
             } else {
-                const std::string action = registry_.approval_reason(call.name, call.arguments);
-                bool allowed = true;
-                if (!action.empty()) {
+                // Extension hooks see the call first; a refusal skips the approval question and the tool.
+                const tools::HookVerdict gate = registry_.run_pre_tool_hooks(call.name, call.arguments, env);
+                for (const std::string& note : gate.notices) observer.on_notice(note);
+                const std::string action = gate.allow ? registry_.approval_reason(call.name, call.arguments) : std::string();
+                bool allowed = gate.allow;
+                if (allowed && !action.empty()) {
                     if (cfg_.approval == "deny") {
                         allowed = false;
                     } else if (cfg_.approval == "ask") {
                         allowed = observer.approve(call, action);
                     }
                 }
-                if (allowed) {
-                    tools::ToolEnv env{shell_, workspace_, cancel, &todos_};
+                if (!gate.allow) {
+                    tr.ok = false;
+                    tr.data = json::obj({{"error", "blocked by extension " + gate.extension + ": " + gate.reason}});
+                    tr.summary = "blocked by extension " + gate.extension;
+                } else if (allowed) {
                     tr = registry_.call(call.name, call.arguments, env);
+                    ran = true;
                 } else {
                     tr.ok = false;
                     tr.data = json::obj({{"error", "not approved by the user: " + action}});
@@ -364,6 +422,11 @@ RunResult Agent::run(const std::string& user_message, AgentObserver& observer, c
             tool_msg.summary = tr.summary;
             tool_msg.ok = tr.ok;
             push(std::move(tool_msg), &observer);
+            if (ran) {
+                for (const std::string& note : registry_.run_post_tool_hooks(call.name, call.arguments, tr, env)) {
+                    observer.on_notice(note);
+                }
+            }
         }
         if (cancelled()) {
             res.cancelled = true;

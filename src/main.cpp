@@ -22,11 +22,14 @@
 #include "core/json.hpp"
 #include "core/term.hpp"
 #include "core/util.hpp"
+#include "server/rpc.hpp"
 #include "server/web_ui.hpp"
 #include "tools/device_probe.hpp"
+#include "tools/extensions.hpp"
 #include "tools/frame_stats.hpp"
 #include "tools/gpu_info.hpp"
 #include "tools/logcat_inspect.hpp"
+#include "tools/packages.hpp"
 #include "tools/perfetto_capture.hpp"
 #include "tools/registry.hpp"
 #include "tools/skills.hpp"
@@ -120,10 +123,12 @@ const std::map<std::string, std::pair<std::set<std::string>, std::set<std::strin
     {"logcat", {{"pkg", "tag", "priority", "lines"}, {"json", "errors-only"}}},
     {"ask", {{}, {"json", "no-session"}}},
     {"chat", {{"session"}, {"continue", "no-session"}}},
+    {"rpc", {{}, {"no-session"}}},
     {"serve", {{"host", "port", "token", "display"}, {"no-token", "open", "no-session"}}},
     {"sessions", {{}, {"json"}}},
     {"tools", {{}, {"json"}}},
     {"tool", {{}, {}}},
+    {"pkg", {{"name"}, {"json", "force"}}},
     {"config", {{}, {"force"}}},
     {"version", {{}, {}}},
     {"help", {{}, {}}},
@@ -223,11 +228,17 @@ Agent
   ask "<prompt>" [--json] [--no-session]     one-shot agent run with all tools ("-" reads stdin)
   chat [--continue | --session ID] [--no-session]
                                              interactive agent (/help inside for commands)
+  rpc [--no-session]                         headless JSON-RPC: one JSON request per line on stdin; events and
+                                             responses, one JSON document per line, on stdout
   sessions [--json]                          saved conversations: id, time, model, turns, first prompt
   serve [--host 127.0.0.1] [--port 8787] [--open] [--display N] [--no-token] [--no-session]
                                              dashboard + chat in the browser (dual-screen friendly)
 
 Other
+  pkg list [--json]                          installed packages: skills, prompts and extensions
+  pkg install <dir-or-git-url> [--name NAME] [--force]
+                                             install a package into ~/.sledge/packages
+  pkg remove <name>                          uninstall a package
   tools [--json]                             list agent tools
   tool <name> ['{"json":"args"}']            run one tool directly and print its JSON
   config [show|init|path] [--force]          show or create ~/.config/sledge/config.json
@@ -391,7 +402,17 @@ struct Env {
     tools::Workspace workspace;
     tools::ToolRegistry registry;
     std::string sessions_dir;  // where conversations are saved; empty when saving is off
+    std::vector<std::string> extension_warnings;  // manifests and tools that could not be used
 };
+
+// Executable extensions add tools and hooks to the registry. A manifest that cannot be used, or a tool whose name is
+// taken, is a warning on stderr; everything else keeps working.
+void load_extensions(Env& env) {
+    tools::ExtensionSet found = tools::discover_extensions(env.workspace.root(), home_dir(), &env.workspace);
+    env.extension_warnings = std::move(found.warnings);
+    for (std::string& w : tools::register_extensions(env.registry, found)) env.extension_warnings.push_back(std::move(w));
+    for (const std::string& w : env.extension_warnings) eprint(term::yellow("warning: ") + w + "\n");
+}
 
 int cmd_probe(const Cli& cli, Env& env) {
     json::Value p = tools::probe_device(env.shell, tools::ProbeOptions{!cli.has("no-gpu-api")});
@@ -594,6 +615,10 @@ void print_status(const agent::Agent& ag, const TerminalObserver& obs) {
                                             : ag.session_id() + term::dim("  " + ag.session_path());
     }
     row("session", session);
+    if (!ag.parent_session().empty()) {
+        row("branch", (ag.branch_label().empty() ? std::string() : "[" + ag.branch_label() + "] ") +
+                          strf("from %s at turn %d", ag.parent_session().c_str(), ag.branch_point()));
+    }
     row("context", context_bar(fraction, 20) + strf(" %.0f%%  %s / %s chars, %zu messages", fraction * 100.0,
                                                     grouped(st.context_chars).c_str(), grouped(st.budget_chars).c_str(),
                                                     st.messages));
@@ -623,6 +648,12 @@ void print_resumed(const agent::Agent& ag) {
     }
 }
 
+// Where a skill or prompt template came from, for /skills and /prompts.
+std::string source_label(bool global, const std::string& package) {
+    if (!package.empty()) return "  (package " + package + ")";
+    return global ? "  (global)" : "  (workspace)";
+}
+
 bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, TerminalObserver& obs, bool* quit) {
     const auto words = split_ws(line);
     const std::string cmd = words.empty() ? std::string() : to_lower(words[0]);
@@ -637,7 +668,7 @@ bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, Term
         ag.clear();
         print(term::dim("conversation cleared (the previous one stays in /sessions)") + "\n");
     } else if (cmd == "/sessions") {
-        print(agent::format_session_list(agent::list_sessions(sessions_dir), ag.session_id()));
+        print(agent::format_session_list(agent::list_sessions(sessions_dir, &env.workspace), ag.session_id()));
         print(term::dim("/resume <id> continues one; a unique start of the id is enough") + "\n");
     } else if (cmd == "/resume") {
         std::string err;
@@ -759,28 +790,90 @@ bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, Term
         const std::string mode = to_lower(arg(1));
         if (mode == "ask" || mode == "auto" || mode == "deny") ag.mutable_config().approval = mode;
         print("approval: " + ag.config().approval + "\n");
+    } else if (cmd == "/branch" || cmd == "/fork") {
+        const agent::BranchArgs args = agent::parse_branch_args(rest);
+        if (!args.error.empty()) {
+            print(term::red(args.error) + "\n");
+        } else {
+            const agent::BranchResult b = ag.branch(args.label, args.turn);
+            if (!b.ok) {
+                print(term::red(b.error) + "\n");
+            } else {
+                print(term::bold("branched ") + b.session_id +
+                      strf(" from %s at turn %d of %d", b.parent_id.c_str(), b.branch_point, b.parent_turns) +
+                      (b.label.empty() ? std::string() : "  [" + b.label + "]") + "\n");
+                print(term::dim(strf("%zu message(s) copied. You are on the branch now; /tree shows the branches and "
+                                     "/resume %s returns to the parent.",
+                                     b.messages, b.parent_id.c_str())) +
+                      "\n");
+            }
+        }
+    } else if (cmd == "/tree") {
+        if (!ag.sessions_enabled()) {
+            print(term::dim("sessions are not being saved (--no-session or save_sessions: false), so there is nothing to branch") +
+                  "\n");
+        } else {
+            const std::string tree =
+                agent::format_session_tree(agent::list_sessions(sessions_dir, &env.workspace), ag.session_id());
+            if (tree.empty()) {
+                print(term::dim("nothing to show yet: /tree draws a conversation and its branches once it has a saved turn") +
+                      "\n");
+            } else {
+                print(tree);
+                const bool alone = std::count(tree.begin(), tree.end(), '\n') == 1;
+                print(term::dim(alone ? "no branches yet: /branch [label] [turn] forks this conversation"
+                                      : "* is where you are; /resume <id> switches to any of them, /branch [label] [turn] forks again") +
+                      "\n");
+            }
+        }
+    } else if (cmd == "/extensions") {
+        const std::vector<tools::ExtensionInfo>& extensions = env.registry.extensions();
+        if (extensions.empty()) {
+            print(term::dim("no extensions: add <workspace>/.sledge/extensions/<name>/extension.json or "
+                            "~/.sledge/extensions/<name>/extension.json (see the README)") +
+                  "\n");
+        }
+        for (const tools::ExtensionInfo& e : extensions) {
+            print(term::bold(strf("%-20s", e.name.c_str())) + " " + e.description + term::dim("  (" + e.source + ")") + "\n");
+            if (!e.tools.empty()) {
+                std::vector<std::string> shown;
+                for (const std::string& name : e.tools) {
+                    const tools::ToolSpec* spec = env.registry.find(name);
+                    shown.push_back(spec && spec->approval ? name + " (asks first)" : name);
+                }
+                print("    tools: " + join(shown, ", ") + "\n");
+            }
+            if (!e.hooks.empty()) print("    hooks: " + join(e.hooks, ", ") + "\n");
+        }
+        for (const std::string& w : env.extension_warnings) print(term::yellow("warning: " + w) + "\n");
+    } else if (cmd == "/packages") {
+        const std::vector<tools::Package> packages = tools::list_packages(home_dir(), &env.workspace);
+        print(tools::format_package_list(packages));
+        if (packages.empty()) {
+            print(term::dim("sledge pkg install <dir-or-git-url> adds one (skills/, prompts/ and extensions/)") + "\n");
+        }
     } else if (cmd == "/tools") {
         print_tool_list(env.registry);
     } else if (cmd == "/skills") {
         const std::vector<tools::Skill> skills = tools::discover_skills(env.workspace.root(), home_dir(), &env.workspace);
         if (skills.empty()) {
             print(term::dim("no skills: add ~/.sledge/skills/<name>/SKILL.md or <workspace>/.sledge/skills/<name>/SKILL.md "
-                            "with `name:` and `description:` frontmatter") + "\n");
+                            "with `name:` and `description:` frontmatter, or install a package (sledge pkg install)") + "\n");
         }
         for (const tools::Skill& sk : skills) {
             print(term::bold(strf("%-20s", sk.name.c_str())) + " " + sk.description +
-                  term::dim(sk.global ? "  (global)" : "  (workspace)") + "\n");
+                  term::dim(source_label(sk.global, sk.package)) + "\n");
         }
     } else if (cmd == "/prompts") {
         const std::vector<tools::PromptTemplate> prompts =
             tools::discover_prompts(env.workspace.root(), home_dir(), &env.workspace);
         if (prompts.empty()) {
-            print(term::dim("no prompt templates: add ~/.sledge/prompts/<name>.md or <workspace>/.sledge/prompts/<name>.md") +
-                  "\n");
+            print(term::dim("no prompt templates: add ~/.sledge/prompts/<name>.md or <workspace>/.sledge/prompts/<name>.md, "
+                            "or install a package (sledge pkg install)") + "\n");
         }
         for (const tools::PromptTemplate& t : prompts) {
             print(term::bold(strf("/%-19s", t.name.c_str())) + " " + t.description +
-                  term::dim(t.global ? "  (global)" : "  (workspace)") + "\n");
+                  term::dim(source_label(t.global, t.package)) + "\n");
         }
     } else if (cmd == "/help" || cmd == "/?") {
         print("/status                model, session, context use, turns and tool calls\n"
@@ -790,6 +883,8 @@ bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, Term
               "/export <path.md>      write a Markdown transcript\n"
               "/compact               shrink the context now (trims old tool output, drops old exchanges)\n"
               "/undo                  remove the last prompt and everything after it\n"
+              "/branch [label] [turn] fork the conversation into a new session (/fork too); turn = turns to keep\n"
+              "/tree                  the branches of this conversation, * marks the active session\n"
               "/thinking [on|off]     show or fold the model's reasoning\n"
               "/reasoning [level]     low|medium|high|xhigh (off: the model's default)\n"
               "/probe                 device inventory\n"
@@ -800,6 +895,8 @@ bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, Term
               "/approve ask|auto|deny approval for shell commands and file writes\n"
               "/tools                 list agent tools\n"
               "/skills                list skills (the model loads them with read_skill)\n"
+              "/extensions            list executable extensions with their tools and hooks\n"
+              "/packages              list installed packages (sledge pkg manages them)\n"
               "/prompts               list prompt templates\n"
               "/prompt <name> [args]  run a prompt template (or just /<name> [args])\n"
               "/clear                 start a new conversation (the old one stays saved)\n"
@@ -865,7 +962,8 @@ int cmd_chat(const Cli& cli, Env& env) {
         resume_path = *path;
     } else if (cli.has("continue")) {
         bool other_workspace = false;
-        const auto latest = agent::latest_session(agent::list_sessions(sessions_dir), env.workspace.root(), &other_workspace);
+        const auto latest =
+            agent::latest_session(agent::list_sessions(sessions_dir, &env.workspace), env.workspace.root(), &other_workspace);
         if (!latest) {
             print(term::dim("no saved sessions yet; starting a new one") + "\n");
         } else {
@@ -890,6 +988,9 @@ int cmd_chat(const Cli& cli, Env& env) {
     const std::string context_files = context_files_text(ag.project_context());
     if (!context_files.empty()) print(term::dim("project instructions: " + context_files) + "\n");
     if (!ag.skills().empty()) print(term::dim(strf("%zu skill(s) available (/skills)", ag.skills().size())) + "\n");
+    if (!env.registry.extensions().empty()) {
+        print(term::dim(strf("%zu extension(s) loaded (/extensions)", env.registry.extensions().size())) + "\n");
+    }
 
     int64_t last_interrupt = 0;
     while (true) {
@@ -949,9 +1050,9 @@ int cmd_chat(const Cli& cli, Env& env) {
     return 0;
 }
 
-int cmd_sessions(const Cli& cli, Env&) {
+int cmd_sessions(const Cli& cli, Env& env) {
     const std::string dir = agent::default_sessions_dir();
-    const std::vector<agent::SessionSummary> sessions = agent::list_sessions(dir);
+    const std::vector<agent::SessionSummary> sessions = agent::list_sessions(dir, &env.workspace);
     if (cli.has("json")) {
         json::Value list = json::Value::array();
         for (const agent::SessionSummary& s : sessions) list.push_back(agent::session_json(s));
@@ -961,6 +1062,60 @@ int cmd_sessions(const Cli& cli, Env&) {
     print(agent::format_session_list(sessions, ""));
     if (!sessions.empty()) print(term::dim("directory: " + dir + "  |  sledge chat --continue or --session <id> resumes one") + "\n");
     return 0;
+}
+
+int cmd_pkg(const Cli& cli, Env& env) {
+    const std::string sub = cli.pos.empty() ? std::string() : cli.pos[0];
+    const std::string home = home_dir();
+    if (sub == "list" && cli.pos.size() == 1) {
+        const std::vector<tools::Package> packages = tools::list_packages(home, &env.workspace);
+        if (cli.has("json")) {
+            json::Value list = json::Value::array();
+            for (const tools::Package& p : packages) list.push_back(tools::package_json(p));
+            print(json::obj({{"dir", tools::packages_dir(home)}, {"packages", std::move(list)}}).dump(2) + "\n");
+            return 0;
+        }
+        print(tools::format_package_list(packages));
+        if (!packages.empty()) print(term::dim("directory: " + tools::packages_dir(home)) + "\n");
+        return 0;
+    }
+    if (sub == "install" && cli.pos.size() == 2) {
+        tools::InstallOptions options;
+        options.name = cli.get("name");
+        options.force = cli.has("force");
+        options.cancel = &g_interrupted;
+        const tools::PackageInstall r = tools::install_package(home, cli.pos[1], options, &env.workspace);
+        if (!r.ok) {
+            eprint(term::red("error: ") + r.error + "\n");
+            return 1;
+        }
+        print(term::bold(r.replaced ? "replaced " : "installed ") + r.package.name + term::dim("  " + r.package.dir) + "\n");
+        print("  provides: " + tools::describe_package_contents(r.package) + "\n");
+        for (const std::string& s : r.skipped) eprint(term::yellow("  skipped " + s) + "\n");
+        if (!r.package.extensions.empty()) {
+            eprint(term::dim("  extensions are programs that run with your privileges; read them before you rely on them") + "\n");
+        }
+        return 0;
+    }
+    if (sub == "remove" && cli.pos.size() == 2) {
+        std::string err;
+        if (!tools::remove_package(home, cli.pos[1], &err)) {
+            eprint(term::red("error: ") + err + "\n");
+            return 1;
+        }
+        print("removed " + cli.pos[1] + "\n");
+        return 0;
+    }
+    eprint("usage: sledge pkg list [--json]\n"
+           "       sledge pkg install <dir-or-git-url> [--name NAME] [--force]\n"
+           "       sledge pkg remove <name>\n");
+    return 2;
+}
+
+int cmd_rpc(const Cli&, Env& env) {
+    server::RpcOptions o;
+    o.sessions_dir = env.sessions_dir;
+    return server::run_rpc(env.cfg, env.shell, env.registry, env.workspace, o, STDIN_FILENO, STDOUT_FILENO, g_interrupted);
 }
 
 int cmd_serve(const Cli& cli, Env& env) {
@@ -1086,15 +1241,17 @@ int main(int argc, char** argv) {
     if (cli.has("unrestricted")) cfg.unrestricted_fs = true;
     for (const std::string& w : cfg.warnings) eprint(term::yellow("warning: ") + w + "\n");
 
-    const std::set<std::string> cancellable = {"fps", "thermals", "trace", "ask", "chat", "serve", "tool"};
+    const std::set<std::string> cancellable = {"fps", "thermals", "trace", "ask", "chat", "serve", "tool", "rpc", "pkg"};
     if (cancellable.count(cli.command)) install_interrupt_handler();
 
     // The agent's file tools never see Sledge's own config: it can hold API keys.
     Env env{cfg, DeviceShell(cfg.shell),
             tools::Workspace(cfg.workspace, cfg.unrestricted_fs, {cfg.config_path, default_config_path()}),
             tools::build_default_registry(),
-            cfg.save_sessions && !cli.has("no-session") ? agent::default_sessions_dir() : std::string()};
+            cfg.save_sessions && !cli.has("no-session") ? agent::default_sessions_dir() : std::string(),
+            {}};
     const std::string& c = cli.command;
+    if (c == "ask" || c == "chat" || c == "serve" || c == "tools" || c == "tool" || c == "rpc") load_extensions(env);
     if (c == "probe") return cmd_probe(cli, env);
     if (c == "fps") return cmd_fps(cli, env);
     if (c == "thermals") return cmd_thermals(cli, env);
@@ -1106,6 +1263,8 @@ int main(int argc, char** argv) {
     if (c == "serve") return cmd_serve(cli, env);
     if (c == "tools") return cmd_tools(cli, env);
     if (c == "tool") return cmd_tool(cli, env);
+    if (c == "pkg") return cmd_pkg(cli, env);
+    if (c == "rpc") return cmd_rpc(cli, env);
     if (c == "config") return cmd_config(cli, env);
     print(kUsage);
     return 2;

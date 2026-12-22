@@ -173,6 +173,60 @@ ToolResult ToolRegistry::call(std::string_view name, const json::Value& args, To
     return result;
 }
 
+void ToolRegistry::add_hook(ToolHook hook) { hooks_.push_back(std::move(hook)); }
+
+void ToolRegistry::add_extension(ExtensionInfo info) { extensions_.push_back(std::move(info)); }
+
+namespace {
+
+// A hook that throws is a hook that failed, whatever it was written to do.
+HookReply run_hook(const ToolHook& hook, const HookEvent& event, ToolEnv& env) {
+    try {
+        return hook.run(event, env);
+    } catch (const std::exception& e) {
+        HookReply r;
+        r.failed = true;
+        r.error = e.what();
+        return r;
+    }
+}
+
+}  // namespace
+
+HookVerdict ToolRegistry::run_pre_tool_hooks(std::string_view tool, const json::Value& args, ToolEnv& env) const {
+    HookVerdict verdict;
+    const HookEvent event{"pre_tool", std::string(tool), args, nullptr};
+    for (const ToolHook& hook : hooks_) {
+        if (hook.event != event.event) continue;
+        const HookReply r = run_hook(hook, event, env);
+        if (!r.notice.empty()) verdict.notices.push_back("[" + hook.extension + "] " + r.notice);
+        if (r.failed || !r.allow) {
+            verdict.allow = false;
+            verdict.extension = hook.extension;
+            verdict.reason = r.failed ? "its pre_tool hook failed: " + r.error
+                                      : (r.reason.empty() ? std::string("no reason given") : r.reason);
+            break;
+        }
+    }
+    return verdict;
+}
+
+std::vector<std::string> ToolRegistry::run_post_tool_hooks(std::string_view tool, const json::Value& args,
+                                                           const ToolResult& result, ToolEnv& env) const {
+    std::vector<std::string> notices;
+    const HookEvent event{"post_tool", std::string(tool), args, &result};
+    for (const ToolHook& hook : hooks_) {
+        if (hook.event != event.event) continue;
+        const HookReply r = run_hook(hook, event, env);
+        if (r.failed) {
+            notices.push_back("[" + hook.extension + "] its post_tool hook failed: " + r.error);
+        } else if (!r.notice.empty()) {
+            notices.push_back("[" + hook.extension + "] " + r.notice);
+        }
+    }
+    return notices;
+}
+
 ToolRegistry build_default_registry() {
     ToolRegistry reg;
 
@@ -469,9 +523,10 @@ ToolRegistry build_default_registry() {
              {}});
 
     reg.add({"read_skill",
-             "Load a skill: written instructions for a particular job, from ~/.sledge/skills/<name>/SKILL.md or "
-             "<workspace>/.sledge/skills/<name>/SKILL.md. The system prompt lists the available skills; call this with "
-             "a name before starting a task that matches one. Without a name it lists them.",
+             "Load a skill: written instructions for a particular job, from <workspace>/.sledge/skills/<name>/SKILL.md, "
+             "~/.sledge/skills/<name>/SKILL.md or an installed package's skills/<name>/SKILL.md. The system prompt "
+             "lists the available skills; call this with a name before starting a task that matches one. Without a "
+             "name it lists them.",
              schema(json::obj({{"name", prop("string", "Skill name as listed in the system prompt")}})),
              [](const json::Value& a, ToolEnv& env) {
                  const std::vector<Skill> skills = discover_skills(env.workspace.root(), home_dir(), &env.workspace);

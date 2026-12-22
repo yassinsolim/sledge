@@ -45,7 +45,9 @@ add_library(sledge_core STATIC
   src/tools/perfetto_capture.cpp
   src/tools/logcat_inspect.cpp
   src/tools/workspace.cpp
+  src/tools/packages.cpp
   src/tools/skills.cpp
+  src/tools/extensions.cpp
   src/tools/todo.cpp
   src/tools/registry.cpp
   src/agent/config.cpp
@@ -56,6 +58,7 @@ add_library(sledge_core STATIC
   src/agent/prompts.cpp
   src/server/web_ui.cpp
   src/server/web_assets.cpp
+  src/server/rpc.cpp
 )
 
 target_include_directories(sledge_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -114,6 +117,11 @@ if(SLEDGE_BUILD_TESTS)
     target_link_libraries(${test_name} PRIVATE sledge_core)
     target_include_directories(${test_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     sledge_configure_executable(${test_name})
+    # The CLI tests (chat commands, pkg, rpc) run the built binary; they skip themselves when it is not there.
+    if(test_name STREQUAL "test_omp_features")
+      add_dependencies(${test_name} sledge)
+      target_compile_definitions(${test_name} PRIVATE SLEDGE_CLI_PATH="$<TARGET_FILE:sledge>")
+    endif()
     # Cross-compiled test binaries are pushed and run on the device instead.
     if(NOT CMAKE_CROSSCOMPILING)
       add_test(NAME ${test_name} COMMAND ${test_name})

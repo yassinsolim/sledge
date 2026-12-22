@@ -72,6 +72,18 @@ struct UndoResult {
     std::string prompt;
 };
 
+// What Agent::branch did.
+struct BranchResult {
+    bool ok = false;
+    std::string error;
+    std::string session_id;  // the new branch, which is now the active session
+    std::string parent_id;
+    std::string label;
+    int branch_point = 0;  // exchanges the branch starts with
+    int parent_turns = 0;  // exchanges the parent has
+    size_t messages = 0;   // messages copied
+};
+
 class Agent {
 public:
     Agent(Config cfg, const tools::ToolRegistry& registry, const DeviceShell& shell, const tools::Workspace& workspace);
@@ -89,7 +101,7 @@ public:
     std::string system_prompt() const;
     // AGENTS.md / SLEDGE.md as loaded for this conversation.
     const ProjectContext& project_context() const;
-    // The skills listed in the system prompt (~/.sledge/skills and <workspace>/.sledge/skills).
+    // The skills listed in the system prompt (<workspace>/.sledge/skills, ~/.sledge/skills and installed packages).
     const std::vector<tools::Skill>& skills() const;
     // Tool calls without a result that the last resume() closed with an "[interrupted ...]" result.
     int repaired_tool_calls() const { return repaired_tool_calls_; }
@@ -116,6 +128,17 @@ public:
     bool save_transcript(const std::string& path, std::string* error) const;
     // A Markdown transcript of the whole conversation, todo list included.
     std::string export_markdown() const;
+
+    // ---- branches
+    // Forks the conversation into a new session and continues there: the branch starts with the first
+    // `exchange_index` exchanges (0 or less: all of them) of the saved conversation, records the current session
+    // as its parent and `label` as its name, and becomes the active session. The parent file is left as it is, so
+    // /resume brings it back. Needs saved sessions and at least one turn.
+    BranchResult branch(const std::string& label, int exchange_index = 0);
+    // Set when the active session is a branch.
+    const std::string& parent_session() const { return parent_session_; }
+    int branch_point() const { return branch_point_; }
+    const std::string& branch_label() const { return branch_label_; }
 
 private:
     void ensure_system_prompt();
@@ -146,6 +169,9 @@ private:
     std::string session_id_;
     std::string session_created_;
     std::unique_ptr<SessionFile> session_;
+    std::string parent_session_;
+    int branch_point_ = 0;
+    std::string branch_label_;
     bool persist_warned_ = false;
     int64_t last_prompt_tokens_ = -1;
     int64_t last_completion_tokens_ = -1;

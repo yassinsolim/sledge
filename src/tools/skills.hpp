@@ -5,7 +5,9 @@
 //   <dir>/prompts/<name>.md        a reusable prompt, run as /<name> [args] in `sledge chat`; `$ARGUMENTS` in the
 //                                  text is replaced by the arguments, otherwise they are appended
 //
-// <dir> is ~/.sledge (global) or <workspace>/.sledge. A workspace entry replaces a global one of the same name.
+// <dir> is <workspace>/.sledge or ~/.sledge (global). A workspace entry replaces a global one of the same name.
+// Installed packages (tools/packages.hpp) add their own skills/ and prompts/ below both: a package entry is used
+// only when neither the workspace nor ~/.sledge has one of that name, and the first package by name wins.
 // Files that are Sledge's private files (the config with the API keys), also through a symlink or hard link, are
 // never loaded.
 #pragma once
@@ -22,7 +24,8 @@ struct Skill {
     std::string name;
     std::string description;  // one line
     std::string path;         // the SKILL.md
-    bool global = false;      // from ~/.sledge rather than the workspace
+    bool global = false;      // from ~/.sledge (or a package) rather than the workspace
+    std::string package;      // the installed package it came from, if any
 };
 
 struct PromptTemplate {
@@ -31,6 +34,7 @@ struct PromptTemplate {
     std::string path;
     std::string body;  // without the frontmatter
     bool global = false;
+    std::string package;  // the installed package it came from, if any
 };
 
 // Sorted by name. `home` is the directory that holds `.sledge`; `guard` (may be null) supplies the private files.

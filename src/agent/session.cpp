@@ -7,7 +7,9 @@
 #include <cstring>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <random>
+#include <set>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -15,6 +17,7 @@
 
 #include "core/util.hpp"
 #include "tools/todo.hpp"
+#include "tools/workspace.hpp"
 
 namespace sledge::agent {
 
@@ -24,6 +27,7 @@ constexpr std::string_view kSuffix = ".jsonl";
 constexpr int kFormatVersion = 1;
 constexpr size_t kPreviewBytes = 120;
 constexpr size_t kMarkdownOutputBytes = 2000;
+constexpr size_t kMaxLabelBytes = 60;
 
 bool starts_with(std::string_view s, std::string_view prefix) { return s.substr(0, prefix.size()) == prefix; }
 bool ends_with(std::string_view s, std::string_view suffix) {
@@ -71,15 +75,36 @@ std::string model_label(const std::string& provider, const std::string& model) {
     return provider.empty() ? model : provider + ":" + model;
 }
 
+// One line of printable text for a label or an id that came from a file: whitespace collapsed, control characters
+// (terminal escapes) dropped, cut at `max_bytes`.
+std::string clean_label(std::string_view text, size_t max_bytes) {
+    std::string filtered;
+    filtered.reserve(text.size());
+    for (const unsigned char c : text) {
+        if (c == '\n' || c == '\r' || c == '\t') {
+            filtered.push_back(' ');
+        } else if (c >= 0x20 && c != 0x7f) {
+            filtered.push_back(static_cast<char>(c));
+        }
+    }
+    return one_line(sanitize_utf8(filtered), max_bytes);
+}
+
 json::Value header_json(const SessionMeta& meta) {
-    return json::obj({{"type", "session"},
-                      {"version", kFormatVersion},
-                      {"id", meta.id},
-                      {"created", meta.created},
-                      {"workspace", meta.workspace},
-                      {"provider", meta.provider},
-                      {"model", meta.model},
-                      {"sledge", meta.sledge}});
+    json::Value v = json::obj({{"type", "session"},
+                               {"version", kFormatVersion},
+                               {"id", meta.id},
+                               {"created", meta.created},
+                               {"workspace", meta.workspace},
+                               {"provider", meta.provider},
+                               {"model", meta.model},
+                               {"sledge", meta.sledge}});
+    if (!meta.parent_session.empty()) {
+        v.set("parent_session", meta.parent_session);
+        v.set("branch_point", meta.branch_point);
+    }
+    if (!meta.label.empty()) v.set("label", meta.label);
+    return v;
 }
 
 SessionMeta meta_from_header(const json::Value& v) {
@@ -90,6 +115,11 @@ SessionMeta meta_from_header(const json::Value& v) {
     m.provider = v.get("provider").as_string();
     m.model = v.get("model").as_string();
     m.sledge = v.get("sledge").as_string();
+    m.parent_session = clean_label(v.get("parent_session").as_string(), 128);
+    if (!m.parent_session.empty()) {
+        m.branch_point = static_cast<int>(std::clamp<int64_t>(v.get("branch_point").as_int(), 0, 1 << 20));
+    }
+    m.label = clean_label(v.get("label").as_string(), kMaxLabelBytes);
     return m;
 }
 
@@ -179,6 +209,9 @@ std::optional<SessionSummary> summarize(const std::string& path, const std::stri
             s.workspace = meta.workspace;
             s.provider = meta.provider;
             s.model = meta.model;
+            s.parent_session = meta.parent_session;
+            s.branch_point = meta.branch_point;
+            s.label = meta.label;
             have_header = true;
             return;
         }
@@ -244,6 +277,13 @@ std::string new_session_id() {
     return timestamp_for_filename() + strf("-%04x", static_cast<unsigned>(rd() & 0xFFFF));
 }
 
+std::string session_id_from_path(const std::string& path) {
+    const size_t slash = path.find_last_of('/');
+    std::string name = path.substr(slash == std::string::npos ? 0 : slash + 1);
+    if (name.size() > kSuffix.size() && ends_with(name, kSuffix)) name.resize(name.size() - kSuffix.size());
+    return name;
+}
+
 size_t pop_last_exchange(std::vector<Message>& history, std::string* prompt) {
     size_t i = history.size();
     while (i > 0 && history[i - 1].role != Role::User) --i;
@@ -253,6 +293,12 @@ size_t pop_last_exchange(std::vector<Message>& history, std::string* prompt) {
     const size_t removed = history.size() - i;
     history.erase(history.begin() + static_cast<long>(i), history.end());
     return removed;
+}
+
+int count_exchanges(const std::vector<Message>& messages) {
+    int n = 0;
+    for (const Message& m : messages) n += m.role == Role::User ? 1 : 0;
+    return n;
 }
 
 // ---- writer ---------------------------------------------------------------------------
@@ -399,13 +445,13 @@ std::optional<LoadedSession> load_session(const std::string& path, std::string* 
     return out;
 }
 
-std::vector<SessionSummary> list_sessions(const std::string& dir) {
+std::vector<SessionSummary> list_sessions(const std::string& dir, const tools::Workspace* guard) {
     std::vector<SessionSummary> out;
     for (const std::string& name : list_directory(dir)) {
         if (!ends_with(name, kSuffix)) continue;
-        if (auto s = summarize(path_join(dir, name), name.substr(0, name.size() - kSuffix.size()))) {
-            out.push_back(std::move(*s));
-        }
+        const std::string path = path_join(dir, name);
+        if (guard && guard->is_private(path)) continue;
+        if (auto s = summarize(path, name.substr(0, name.size() - kSuffix.size()))) out.push_back(std::move(*s));
     }
     std::sort(out.begin(), out.end(), [](const SessionSummary& a, const SessionSummary& b) {
         return a.updated_ms != b.updated_ms ? a.updated_ms > b.updated_ms : a.id > b.id;
@@ -452,6 +498,145 @@ std::optional<SessionSummary> latest_session(const std::vector<SessionSummary>& 
     if (sessions.empty()) return std::nullopt;
     if (other_workspace) *other_workspace = true;
     return sessions.front();
+}
+
+// ---- branches ----------------------------------------------------------------------------
+
+std::optional<ForkedSession> fork_session(const std::string& dir, const std::string& parent_path,
+                                          const SessionMeta& child, int exchange_index, std::string* error,
+                                          const tools::Workspace* guard) {
+    if (guard && guard->is_private(parent_path)) {
+        if (error) *error = parent_path + " is Sledge's private config file, not a session";
+        return std::nullopt;
+    }
+    auto parent = load_session(parent_path, error);
+    if (!parent) return std::nullopt;
+    const int total = count_exchanges(parent->messages);
+    if (total == 0) {
+        if (error) *error = "nothing to branch: the conversation has no turns yet";
+        return std::nullopt;
+    }
+    const int keep = exchange_index <= 0 ? total : exchange_index;
+    if (keep > total) {
+        if (error) {
+            *error = strf("turn %d does not exist: the conversation has %d turn%s", keep, total, total == 1 ? "" : "s");
+        }
+        return std::nullopt;
+    }
+
+    ForkedSession out;
+    out.parent_turns = total;
+    out.meta = child;
+    out.meta.created = iso8601_utc(wall_ms());
+    out.meta.parent_session = session_id_from_path(parent_path);
+    out.meta.branch_point = keep;
+    out.meta.label = clean_label(child.label, kMaxLabelBytes);
+    size_t end = parent->messages.size();
+    int seen = 0;
+    for (size_t i = 0; i < parent->messages.size(); ++i) {
+        if (parent->messages[i].role == Role::User && ++seen > keep) {
+            end = i;
+            break;
+        }
+    }
+    out.messages.assign(std::make_move_iterator(parent->messages.begin()),
+                        std::make_move_iterator(parent->messages.begin() + static_cast<std::ptrdiff_t>(end)));
+
+    // A clash with an existing id needs the same second and the same four random digits.
+    for (int attempt = 0; attempt < 8 && !out.file; ++attempt) {
+        out.meta.id = new_session_id();
+        if (path_exists(path_join(dir, out.meta.id + std::string(kSuffix)))) continue;
+        out.file = SessionFile::create(dir, out.meta, error);
+        if (!out.file) return std::nullopt;
+    }
+    if (!out.file) {
+        if (error) *error = "cannot pick a free session id in " + dir;
+        return std::nullopt;
+    }
+    out.path = out.file->path();
+    for (const Message& m : out.messages) {
+        if (out.file->write_message(m)) continue;
+        if (error) *error = "cannot write " + out.path + ": " + std::strerror(errno);
+        ::unlink(out.path.c_str());
+        return std::nullopt;
+    }
+    return out;
+}
+
+BranchArgs parse_branch_args(std::string_view text) {
+    BranchArgs out;
+    std::vector<std::string_view> words = split_ws(trim(text));
+    if (!words.empty() && words.back().find_first_not_of("0123456789") == std::string_view::npos) {
+        const auto turn = parse_int(words.back());
+        if (!turn || *turn < 1 || *turn > (1 << 20)) {
+            out.error = "the turn must be a whole number of 1 or more (/status shows how many turns there are)";
+            return out;
+        }
+        out.turn = static_cast<int>(*turn);
+        words.pop_back();
+    }
+    for (const std::string_view w : words) out.label += (out.label.empty() ? "" : " ") + std::string(w);
+    return out;
+}
+
+std::string format_session_tree(const std::vector<SessionSummary>& sessions, std::string_view current_id) {
+    std::map<std::string, const SessionSummary*, std::less<>> by_id;
+    for (const SessionSummary& s : sessions) by_id.emplace(s.id, &s);
+    const auto current = by_id.find(current_id);
+    if (current == by_id.end()) return {};
+
+    std::map<std::string, std::vector<const SessionSummary*>> children;
+    for (const SessionSummary& s : sessions) {
+        if (!s.parent_session.empty()) children[s.parent_session].push_back(&s);
+    }
+    for (auto& entry : children) {
+        std::sort(entry.second.begin(), entry.second.end(), [](const SessionSummary* a, const SessionSummary* b) {
+            return a->created != b->created ? a->created < b->created : a->id < b->id;
+        });
+    }
+
+    // Up to the oldest ancestor that is still saved. The set stops a damaged file that names its own descendant.
+    const SessionSummary* root = current->second;
+    std::set<std::string> climbed{root->id};
+    while (!root->parent_session.empty()) {
+        const auto parent = by_id.find(root->parent_session);
+        if (parent == by_id.end() || !climbed.insert(parent->second->id).second) break;
+        root = parent->second;
+    }
+
+    std::string out;
+    const auto row = [&](const SessionSummary& s, const std::string& prefix, bool is_root) {
+        std::string text = s.id;
+        if (!s.parent_session.empty()) {
+            if (!s.label.empty()) text += "  [" + s.label + "]";
+            text += strf("  from turn %d", s.branch_point);
+        }
+        text += strf("  %d turn%s", s.turns, s.turns == 1 ? "" : "s");
+        if (is_root && !s.first_prompt.empty()) text += "  \"" + one_line(s.first_prompt, 50) + "\"";
+        if (is_root && !s.parent_session.empty() && by_id.find(s.parent_session) == by_id.end()) {
+            text += "  (branched from " + s.parent_session + ", no longer saved)";
+        }
+        out += strf("%c %s%s\n", s.id == current_id ? '*' : ' ', prefix.c_str(), text.c_str());
+    };
+
+    std::set<std::string> drawn{root->id};
+    row(*root, "", true);
+    std::function<void(const SessionSummary&, const std::string&)> walk = [&](const SessionSummary& node,
+                                                                             const std::string& indent) {
+        const auto it = children.find(node.id);
+        if (it == children.end()) return;
+        std::vector<const SessionSummary*> kids;
+        for (const SessionSummary* kid : it->second) {
+            if (drawn.insert(kid->id).second) kids.push_back(kid);
+        }
+        for (size_t i = 0; i < kids.size(); ++i) {
+            const bool last = i + 1 == kids.size();
+            row(*kids[i], indent + (last ? "`-- " : "|-- "), false);
+            walk(*kids[i], indent + (last ? "    " : "|   "));
+        }
+    };
+    walk(*root, "");
+    return out;
 }
 
 // ---- output formats ----------------------------------------------------------------------
@@ -526,17 +711,23 @@ std::string format_session_list(const std::vector<SessionSummary>& sessions, std
 }
 
 json::Value session_json(const SessionSummary& s) {
-    return json::obj({{"id", s.id},
-                      {"path", s.path},
-                      {"created", s.created},
-                      {"updated", iso8601_utc(s.updated_ms)},
-                      {"workspace", s.workspace},
-                      {"provider", s.provider},
-                      {"model", s.model},
-                      {"turns", s.turns},
-                      {"messages", s.messages},
-                      {"tool_calls", s.tool_calls},
-                      {"first_prompt", s.first_prompt}});
+    json::Value v = json::obj({{"id", s.id},
+                               {"path", s.path},
+                               {"created", s.created},
+                               {"updated", iso8601_utc(s.updated_ms)},
+                               {"workspace", s.workspace},
+                               {"provider", s.provider},
+                               {"model", s.model},
+                               {"turns", s.turns},
+                               {"messages", s.messages},
+                               {"tool_calls", s.tool_calls},
+                               {"first_prompt", s.first_prompt}});
+    if (!s.parent_session.empty()) {
+        v.set("parent_session", s.parent_session);
+        v.set("branch_point", s.branch_point);
+    }
+    if (!s.label.empty()) v.set("label", s.label);
+    return v;
 }
 
 }  // namespace sledge::agent

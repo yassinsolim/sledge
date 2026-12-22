@@ -25,12 +25,12 @@ Every change should build without warnings on both the host and the Android pres
 - **Portable ARM64 baseline.** Keep `-march=armv8.2-a+dotprod+fp16`. Code that needs newer instructions such as `i8mm` goes in its own file with a function-level target attribute and a runtime `getauxval(AT_HWCAP2)` check.
 - **Measurements must be real.** Parsers work on actual `dumpsys`, sysfs and logcat output. When a value cannot be read, report it as unknown (`null` in JSON) instead of guessing, and say why when it helps.
 - **Expect locked-down devices.** Vendors restrict different nodes. Read files directly first, fall back to other nodes, and use the privileged path (`DeviceShell`) only for what needs it.
-- **Keep the safety boundaries.** Tools with side effects need an approval rule in the registry, file writes go through `Workspace::resolve`, Sledge's config file stays off limits to file tools, and the dashboard keeps its token and `Host` checks.
+- **Keep the safety boundaries.** Tools with side effects need an approval rule in the registry (an extension's tools ask unless their manifest says they only read), file writes go through `Workspace::resolve`, Sledge's config file stays off limits to file tools and is never loaded as a skill, prompt, extension or package file, and the dashboard keeps its token and `Host` checks. Anything new that reads a file the user or a package supplies goes through `Workspace::is_private` first.
 
 ## Code style
 
 - C++20, four-space indentation, lines up to about 120 columns, `snake_case` for functions and variables, `PascalCase` for types.
-- Put pure parsing and analysis in functions that take strings and return values or JSON, and cover them in `tests/test_parsers.cpp` with real captured output. Sessions, project instructions, the glob, git and todo tools, history operations and agent-loop behavior against a scripted model server belong in `tests/test_omp_features.cpp`.
+- Put pure parsing and analysis in functions that take strings and return values or JSON, and cover them in `tests/test_parsers.cpp` with real captured output. Sessions and branches, project instructions, the glob, git and todo tools, history operations, extensions, packages, the JSON-RPC server and agent-loop behavior against a scripted model server belong in `tests/test_omp_features.cpp`; the tests there that drive the command line run the built `sledge` binary with `HOME` pointed at a scratch directory.
 - Comments explain why, not what. Keep headers short and focused.
 - Errors that reach the model or the user should say what failed and what to do about it.
 

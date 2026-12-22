@@ -11,6 +11,7 @@ Sledge is developed on an AYN Thor Max (Snapdragon 8 Gen 2, Adreno 740, Android 
 - **Real measurements.** Frame times from `gfxinfo` or SurfaceFlinger with exact p50/p90/p95/p99, jank against both the 60 Hz and 120 Hz budgets, thermal zones with throttling detection, Perfetto traces set up for games, and logcat with crashes, ANRs and Vulkan/GLES errors pulled out.
 - **Any model.** A local OpenAI-compatible server such as [Fenrir](https://github.com/yassinsolim/fenrir) or `llama-server`, or Claude, GPT, Gemini and OpenRouter. Native `tool_calls`, Qwen-style `<tool_call>` XML and Muse Glimmer's `<atem:function_calls>` blocks all work, and the model's thinking (`reasoning_content` or `<think>`) is shown apart from its answer.
 - **A coding-agent harness.** Conversations are saved as JSONL and can be resumed, `AGENTS.md` and `SLEDGE.md` instructions go into the system prompt, and the agent finds files with `glob_files`, reads them by line range, edits them, checks `git_status` and `git_diff`, and keeps a `todo_list` checklist that you watch live in the terminal and on the dashboard.
+- **Branches, extensions and packages.** `/branch` forks a conversation at any turn and `/tree` draws the family of branches, executable extensions add your own tools and `pre_tool` / `post_tool` hooks written in any language, and `sledge pkg install` brings skills, prompt templates and extensions from a directory or a git repository. `sledge rpc` serves the same agent over standard input and output, one JSON document per line, for editors and scripts.
 - **Dual-screen dashboard.** `sledge serve` puts live thermals, clocks, FPS percentiles and the chat on the Thor's 3.92" bottom screen while the game runs on the 6" top screen.
 
 ## Contents
@@ -20,6 +21,8 @@ Sledge is developed on an AYN Thor Max (Snapdragon 8 Gen 2, Adreno 740, Android 
 - [Run it on the device](#run-it-on-the-device)
 - [Commands](#commands)
 - [Sessions, project instructions and the checklist](#sessions-project-instructions-and-the-checklist)
+- [Extensions and packages](#extensions-and-packages)
+- [Headless mode](#headless-mode)
 - [Models](#models)
 - [Dual-screen workflow on the AYN Thor](#dual-screen-workflow-on-the-ayn-thor)
 - [Configuration](#configuration)
@@ -32,7 +35,8 @@ Sledge is developed on an AYN Thor Max (Snapdragon 8 Gen 2, Adreno 740, Android 
 ```text
   sledge probe, fps,     sledge serve                    sledge ask
   thermals, trace,       web dashboard                   sledge chat
-  logcat, tool           HTTP/1.1 + SSE                       |
+  logcat, tool, pkg      HTTP/1.1 + SSE                  sledge rpc
+                                                              |
         |                     |                               v
         |                     |   chat            +-------------------------+
         |                     +------------------>|       Agent loop        |
@@ -50,6 +54,7 @@ Sledge is developed on an AYN Thor Max (Snapdragon 8 Gen 2, Adreno 740, Android 
   |   logcat_inspect   app_control              |         |   Muse <atem:...> XML      |
   |   read/write/edit/list/glob/grep, shell_exec|         |   Anthropic Messages       |
   |   git_status, git_diff, todo_list           |         +-----+---------------+------+
+  |   read_skill, extension tools               |
   +----------------------+----------------------+               |               |
                          v                               http:// socket   https:// curl
       +-------------------------------------+                   |               |
@@ -62,7 +67,7 @@ Sledge is developed on an AYN Thor Max (Snapdragon 8 Gen 2, Adreno 740, Android 
              perfetto, logcat, am, pm
 ```
 
-The measurement commands call the tools directly. `ask`, `chat` and the dashboard's chat run the agent loop, which sends the conversation and tool schemas to the model, runs the tool calls it gets back, and repeats until the model answers without calling a tool. Every device command goes through `DeviceShell`, which adds `rish -c`, `su -c` or `adb shell` as configured. See [docs/architecture.md](docs/architecture.md) for the details.
+The measurement commands call the tools directly. `ask`, `chat`, `rpc` and the dashboard's chat run the agent loop, which sends the conversation and tool schemas to the model, runs the tool calls it gets back, and repeats until the model answers without calling a tool. Executable extensions add their tools to the same registry, and their `pre_tool` and `post_tool` hooks see every call. Every device command goes through `DeviceShell`, which adds `rish -c`, `su -c` or `adb shell` as configured. See [docs/architecture.md](docs/architecture.md) for the details.
 
 ## Build
 
@@ -146,10 +151,14 @@ sledge trace [package] [--duration N] [--out file.pftrace] [--buffer-mb N] [--pr
 sledge logcat [--pkg P] [--tag T] [--priority V|D|I|W|E|F] [--lines N] [--errors-only] [--json]
 sledge ask "<prompt>" [--json] [--no-session]
 sledge chat [--continue | --session ID] [--no-session]
+sledge rpc [--no-session]
 sledge sessions [--json]
 sledge serve [--host 127.0.0.1] [--port 8787] [--open] [--display N] [--no-token] [--no-session]
 sledge tools [--json]
 sledge tool <name> ['{"json":"args"}']
+sledge pkg list [--json]
+sledge pkg install <dir-or-git-url> [--name NAME] [--force]
+sledge pkg remove <name>
 sledge config [show|init|path]
 ```
 
@@ -177,8 +186,12 @@ Global options: `--privilege`, `--profile`, `--provider`, `--api-url`, `--model`
 | `/compact` | shrink the context now and report characters and messages before and after |
 | `/skills` | list the skills the model can load with `read_skill` |
 | `/prompts` | list prompt templates |
+| `/extensions` | list executable extensions with their tools (marked when they ask for approval) and hooks, and the manifests that could not be loaded |
+| `/packages` | list installed packages and what each provides |
 | `/prompt <name> [args]` | run a prompt template as your message (`/<name> [args]` works too when no built-in command has that name) |
 | `/undo` | remove the last prompt and everything after it; the todo list goes back with it |
+| `/branch [label] [turn]` | fork the conversation into a new session that starts with the first `turn` exchanges (default: all) and continue there; `/fork` is the same |
+| `/tree` | the branches of this conversation as a tree; `*` marks the active session, `/resume <id>` switches to any of them |
 | `/thinking [on\|off]` | show the model's thinking, or fold it into a one-line summary |
 | `/reasoning [low\|medium\|high\|xhigh]` | show or set the reasoning effort (`off` returns to the model's default) |
 | `/probe` | device inventory |
@@ -192,6 +205,8 @@ Global options: `--privilege`, `--profile`, `--provider`, `--api-url`, `--model`
 | `/quit` | exit (Ctrl+D works too) |
 
 **`serve`** starts the dashboard; see the [dual-screen workflow](#dual-screen-workflow-on-the-ayn-thor).
+
+**`rpc`** serves the agent over standard input and output; see [Headless mode](#headless-mode). **`pkg`** installs, lists and removes packages of skills, prompt templates and extensions; see [Packages](#packages).
 
 **`tool`** runs a single agent tool and prints its JSON, which is useful for scripts:
 
@@ -222,15 +237,34 @@ sledge chat --no-session         # do not save this conversation
 
 `--no-session` (also on `ask` and `serve`) or `"save_sessions": false` turns saving off. The dashboard saves its conversation the same way and lists the saved ones under **Sessions**.
 
+### Branches
+
+`/branch [label] [turn]` (or `/fork`) forks the conversation into a new session and continues there. The branch starts with the first `turn` exchanges (user prompts) of the saved conversation: a trailing whole number is the turn, and without one the branch takes everything; the other words are the label. The new session records where it came from and becomes the active session. The parent file is only read, so it stays exactly as it was, `/resume <id>` brings it back, and either side can be continued without touching the other.
+
+```text
+> /branch try-vulkan 2
+branched 20261222-153045-a1b2 from 20261222-100000-aaaa at turn 2 of 5  [try-vulkan]
+```
+
+The copy comes from the saved file, so a `/compact` in the running conversation does not shorten what the branch starts with. `/tree` draws the family of the active session from its oldest saved ancestor down, with each branch's label, the turn it started from and its number of turns, and a `*` in front of where you are:
+
+```text
+  20261222-100000-aaaa  5 turns  "Why does it stutter?"
+  |-- 20261222-110000-bbbb  [lower-res]  from turn 1  3 turns
+* `-- 20261222-153045-a1b2  [try-vulkan]  from turn 2  2 turns
+```
+
+Branching needs saved sessions (not `--no-session`) and at least one turn, and `/status` shows the branch you are on. A branch is an ordinary session file whose header has three more optional keys: `parent_session`, `branch_point` (how many of the parent's exchanges were copied) and `label`. Files written before branching existed do not have them and load unchanged. `sledge sessions --json` lists them, and the `branch` method of [headless mode](#headless-mode) does what `/branch` does.
+
 ### Project instructions
 
 Sledge reads `AGENTS.md` and `SLEDGE.md` from the workspace root, and the same names from `~/.sledge/`, and adds them to the system prompt under a `Project context` heading. The global files come first, so the project has the last word. Together they are capped at 16 KiB: a longer file is cut at a line boundary with a note, and files that no longer fit are left out. A file that is reachable under both names (a symlink) is loaded once. `/status` lists what was loaded, and `chat` names the files when it starts. Sledge's own config file, which holds API keys, is never loaded this way, not even through a symlink or hard link named `AGENTS.md`; `git_diff` leaves it out of diffs for the same reason.
 
 ### Skills and prompt templates
 
-`~/.sledge/skills/<name>/SKILL.md` and `<workspace>/.sledge/skills/<name>/SKILL.md` are skills: Markdown with `name:` and `description:` frontmatter. The system prompt lists them in a compact `<skills>` catalog (name and one line), and the model loads one with the `read_skill` tool when a task matches. A workspace skill replaces a global one of the same name; `/skills` lists them.
+`~/.sledge/skills/<name>/SKILL.md` and `<workspace>/.sledge/skills/<name>/SKILL.md` are skills: Markdown with `name:` and `description:` frontmatter. The system prompt lists them in a compact `<skills>` catalog (name and one line), and the model loads one with the `read_skill` tool when a task matches. A workspace skill replaces a global one of the same name, and both outrank a skill from an installed [package](#packages); `/skills` lists them and says where each one came from.
 
-`~/.sledge/prompts/<name>.md` and `<workspace>/.sledge/prompts/<name>.md` are prompt templates (optional `description:` frontmatter). `/prompt <name> [args]`, or just `/<name> [args]`, sends the template as your message with `$ARGUMENTS` replaced by the arguments, or the arguments appended when the template has no `$ARGUMENTS`. Both kinds skip Sledge's private config file, links to it included.
+`~/.sledge/prompts/<name>.md` and `<workspace>/.sledge/prompts/<name>.md` are prompt templates (optional `description:` frontmatter). `/prompt <name> [args]`, or just `/<name> [args]`, sends the template as your message with `$ARGUMENTS` replaced by the arguments, or the arguments appended when the template has no `$ARGUMENTS`. Both kinds skip Sledge's private config file, links to it included. Packages can bring both (`~/.sledge/packages/<name>/skills/` and `prompts/`); the order is the workspace, then `~/.sledge`, then packages.
 
 A resumed session whose last turn was cut off mid tool call (the process was killed) gets an `[interrupted: ...]` result for every call that has none, so the next request is valid; the tools are not run again.
 
@@ -238,6 +272,118 @@ A resumed session whose last turn was cut off mid tool call (the process was kil
 
 For multi-step work the system prompt tells the model to write a plan with `todo_list`, mark each task `start` and `done` as it goes, and `add` tasks it discovers. The list lives in the conversation: `/undo` and `/resume` restore it from the saved tool results. The terminal prints it after every change, and the dashboard shows a progress pill (`1/3 · Fix the shader`) that expands to the full list.
 
+
+## Extensions and packages
+
+### Executable extensions
+
+An extension adds tools and hooks to the agent with a program written in anything that can read standard input: a shell script, Python, a small C++ binary. It is a directory with an `extension.json` manifest and the program the manifest names. Sledge looks in three places:
+
+| Directory | Source |
+| --- | --- |
+| `<workspace>/.sledge/extensions/<name>/` | `workspace` |
+| `~/.sledge/extensions/<name>/` | `global` |
+| `~/.sledge/packages/<package>/extensions/<name>/` | `package <package>` |
+
+An extension with the same name as one found earlier in that list is ignored, so the workspace overrides `~/.sledge` and both override packages. A tool whose name is taken, by a built-in tool or by an earlier extension, is skipped with a warning: extensions add tools, they never replace one. Anything that cannot be used (invalid JSON, a missing or non-executable program, an unknown hook) is a warning on stderr and in `/extensions`, and the rest keeps working.
+
+```json
+{
+  "name": "my_ext",
+  "description": "One-line description",
+  "executable": "./run.sh",
+  "timeout_sec": 30,
+  "tools": [
+    {
+      "name": "my_tool",
+      "description": "What it does",
+      "parameters": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] },
+      "mutating": true
+    }
+  ],
+  "hooks": ["pre_tool", "post_tool"]
+}
+```
+
+`name` defaults to the directory's name. `executable` is relative to the extension directory. `timeout_sec` (1 to 600, default 30) bounds every call. `parameters` is the JSON Schema the model sees; Sledge checks its `required` fields and converts loosely typed values (`"5"` for an integer) as it does for the built-in tools. Comments and trailing commas are allowed in the manifest. An extension needs at least one tool or hook.
+
+**Protocol.** For every call Sledge starts the executable in the workspace directory, with `SLEDGE_WORKSPACE` and `SLEDGE_EXTENSION_DIR` in its environment, writes one JSON request and a newline to its standard input, and reads the answer from its standard output: all of it, or its last line when the program logs before answering (no output is `{}`). Standard error belongs to the program.
+
+```text
+tool call   {"kind":"tool","tool":"my_tool","arguments":{...},"workspace":"/path/to/workspace"}
+answer      {"ok":true,"text":"...","data":{...}}     or     {"ok":false,"error":"..."}
+
+pre_tool    {"kind":"hook","event":"pre_tool","tool":"write_file","arguments":{...},"workspace":"..."}
+answer      {"allow":false,"reason":"writes are frozen"}     ({"allow":true}, or nothing, lets the call through)
+
+post_tool   {"kind":"hook","event":"post_tool","tool":"read_file","arguments":{...},"workspace":"...",
+             "result":{...},"ok":true,"summary":"..."}
+answer      {"notice":"one line for the user"}     (optional; anything else is ignored)
+```
+
+The model gets the `text` and `data` of a successful tool call, or the `error` of a failed one: `"ok": false`, an `error` key, a non-zero exit, a timeout or an answer that is not a JSON object all count as failures. Hooks run for every tool call, the built-in tools included. A `pre_tool` hook that refuses a call stops it before it is approved or run, and the model is told `blocked by extension <name>: <reason>`. A `pre_tool` hook that cannot answer (it does not start, times out or answers nonsense) refuses the call too, because a gate that does not answer should not wave calls through. A `post_tool` hook runs after a call that ran; a notice from either hook is shown as `[<extension>] <text>`.
+
+**Approval.** An extension tool asks for approval like `shell_exec` does, unless the manifest says it changes nothing: `"read_only": true` or `"mutating": false` on the tool, or `"read_only": true` on the extension for all its tools. A tool that says `"mutating": true` or `"read_only": false` asks even when another key says otherwise. Approval mode `deny` refuses such calls, and so does [headless mode](#headless-mode), which cannot ask, unless it runs with `--yes`.
+
+**Where a program may live.** The executable has to resolve, after following symbolic links, to a regular executable file inside the extension directory, and neither it nor the manifest may be Sledge's private config file (API keys), also through a symlink or hard link. Both checks run again before every start.
+
+`/extensions` in `chat` lists what is loaded, with each extension's tools (marked `(asks first)` when they need approval) and hooks, and repeats the warnings.
+
+### Packages
+
+A package is a directory with any mix of `skills/<name>/SKILL.md`, `prompts/<name>.md` and `extensions/<name>/extension.json`, and an optional `package.json` with `name`, `version` and `description`. Installed packages live in `~/.sledge/packages/<name>/` and need no further setup: their skills, prompt templates and extensions are found by the same discovery as everything else, and rank below the workspace's and `~/.sledge`'s own. Of two packages that offer the same name, the one that sorts first wins.
+
+```sh
+sledge pkg install ~/src/gfx-tools                    # a local directory
+sledge pkg install https://github.com/you/gfx-tools   # a git repository, cloned with --depth 1
+sledge pkg install ./gfx --name gfx-dev --force       # under another name, replacing an installed package
+sledge pkg list [--json]
+sledge pkg remove gfx-tools
+```
+
+`install` needs a source with at least one of `skills/`, `prompts/`, `extensions/` or `package.json`. The package is named by `package.json`, else the directory (or the repository), unless `--name` says otherwise, and an installed package is only replaced with `--force`. It prints what the package provides. Git sources are `https://`, `http://`, `ssh://`, `git://` and `file://` URLs and `user@host:path`. Only regular files and directories are copied: symbolic links are skipped and listed, `.git` and `node_modules` are left out, a package can have at most 5000 files, 64 MiB and 12 levels of directories, and a failed install leaves nothing behind. `remove` deletes one package; if the package directory is a symbolic link to a checkout you are developing, only the link goes. `/packages` lists them inside `chat`.
+
+Extensions are programs that run with your privileges. Read a package's `extensions/` before you install it; its tools ask for approval unless they say they only read.
+
+## Headless mode
+
+`sledge rpc` serves the agent over standard input and output for editors, scripts and other programs: one JSON document per line in, one per line out, no terminal involved. It takes the global options of `chat` (`--workspace`, `--model`, `--api-url`, `--approval`, ...) and `--no-session`. Conversations are saved like any other, so a `session_id` it returns works with `sledge chat --session`.
+
+```sh
+printf '%s\n' '{"id":1,"method":"prompt","params":{"text":"Why does it stutter?"}}' '{"id":2,"method":"shutdown"}' | sledge rpc
+```
+
+A request is `{"id": 1, "method": "...", "params": {...}}`, where `id` is a string, a number or null and `params` is optional. Requests are handled in order. The response is `{"id": 1, "result": {...}}` or `{"id": 1, "error": {"code": -32601, "message": "..."}}`. Warnings (a broken extension manifest, say) go to stderr, so standard output is JSON and nothing else.
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `prompt` | `text` | `answer`, `turns`, `tool_calls`, `session_id`, `cancelled`, `max_turns_reached` |
+| `status` | | `version`, `provider`, `model`, `reasoning_effort`, `session_id`, `messages`, `turns`, `tool_calls`, `context_chars`, `budget_chars`, `approval`, `workspace`, `tools` (names), `extensions` (`name`, `description`, `source`, `tools`, `hooks`), `skills` (`name`, `description`); on a branch also `parent_session`, `branch_point` and `label` |
+| `compact` | | `changed`, `before_chars`, `after_chars`, `before_messages`, `after_messages`, `tool_outputs_trimmed`, `exchanges_dropped` |
+| `branch` | `label`, `turn` (both optional) | `session_id` of the new branch, which is now the active session, `parent_session`, `label`, `branch_point`, `parent_turns`, `messages` |
+| `clear` | | `cleared` and the `session_id` of the new conversation |
+| `list_tools` | | `tools`: the `name` and `description` of every tool, extension tools included |
+| `shutdown` | | `{"ok": true}`, after which the process exits |
+
+While a `prompt` runs, events stream before its response. They carry no `id`, and they come in the order things happen:
+
+```text
+{"event":"turn","turn":1}
+{"event":"reasoning","text":"Check the frame stats first."}
+{"event":"content","text":"Looking at the frame times."}
+{"event":"tool_start","call_id":"call_1","name":"frame_stats","arguments":{"package":"com.example.game"}}
+{"event":"tool_end","call_id":"call_1","name":"frame_stats","ok":true,"summary":"58.2 fps","elapsed_ms":5043}
+{"event":"notice","text":"[guard] checked"}
+{"event":"turn","turn":2}
+{"event":"content","text":"It averages 58 fps."}
+{"id":1,"result":{"answer":"It averages 58 fps.","turns":2,"tool_calls":1,"session_id":"20261222-153045-a1b2","cancelled":false,"max_turns_reached":false}}
+```
+
+`reasoning` and `content` arrive in as many pieces as the model streams. `notice` carries what the user would be told: a call that was not approved, hook notices, a reply cut off at `max_tokens`, a stop at `max_turns`, a session file that cannot be written.
+
+Errors use JSON-RPC's codes. `-32700` is text that is not JSON. `-32600` is a request that is not an object with a `method`, has an `id` that is not a string, number or null, or is a line longer than 16 MiB (which is skipped). `-32601` is an unknown method, `-32602` bad `params`, and `-32000` work that failed: a model error (its `data` says how many `turns` and `tool_calls` the prompt got through), or nothing to branch yet. The server keeps going after an error.
+
+The server never asks questions. With the default approval mode `ask`, a call that needs approval (a shell command, a file write, an extension tool that changes things) is refused, the model is told so, and a `notice` says how to allow it: run `sledge rpc --yes` (or `--approval auto`). `--approval deny` refuses those calls without a notice. End of input exits with status 0, like `shutdown`. Ctrl+C ends a running prompt (its response says `cancelled`) and exits with 130, and a closed standard output exits with 1.
 
 ## Models
 
@@ -333,6 +479,7 @@ API keys belong in the environment: set `api_key_env` to the variable's name rat
 - **Workspace.** File writes stay inside the workspace (the current directory, or `--workspace`) unless you pass `--unrestricted`. Reads may go anywhere, since the agent needs `/proc` and `/sys`.
 - **Dashboard.** The server binds to `127.0.0.1` and requires a random token. The printed URL carries it in the fragment (`#token=...`), which browsers do not send to the server; the page moves it into session storage and clears it from the address bar. The server also checks the `Host` header to block DNS rebinding. Binding to any other address always requires the token, even with `--no-token`.
 - **Keys.** Keep API keys in environment variables and point to them with `api_key_env` in the config file, as the template's profiles do. An inline `api_key` works too: `config init` creates the file with mode 600 and `config show` redacts keys. Either way, the agent's file tools (`read_file`, `grep_files`, `write_file`, `edit_file`) refuse to read, search or change Sledge's config file, including through symlinks and hard links, so a prompt injected through a log line or a source file cannot make the model print a stored key.
+- **Extensions and packages.** An extension is a program that runs with your privileges, so a tool of one asks for approval unless its manifest says it only reads, `deny` refuses it, and `sledge rpc` does not run it without `--yes`. A program must stay inside its extension directory, packages are copied without symbolic links, and Sledge's config file with the API keys is never loaded or copied as a manifest, executable, skill, prompt, package or session file (it is not listed, resumed or branched from), also through a symlink or hard link. Read a package before you install it.
 
 ## Tests
 
@@ -344,16 +491,17 @@ scripts/deploy-adb.sh --build --tests       # the same tests on the device
 - `test_json`: parser and serializer round trips, escapes and UTF-8, number formats, malformed input, depth limits.
 - `test_parsers`: gfxinfo framestats and SurfaceFlinger latency parsing with percentile and jank math, thermal zones and throttling detection, logcat crash, ANR and graphics error extraction, OpenAI and Anthropic request building, Qwen XML and OpenAI JSON tool-call parsing, config handling and the workspace tools.
 - `test_net`: HTTP client and server, chunked encoding, Server-Sent Events, cancellation and timeouts, subprocesses, and the agent loop end to end against a scripted model server.
-- `test_omp_features`: Muse Glimmer `<atem:function_calls>` parsing (scalars, multi-line strings, JSON arrays and objects, XML entities, damaged and split calls), `reasoning_effort` in config and requests, session JSONL save, load, undo, listing and lookup, `AGENTS.md` discovery and the 16 KiB cap, skills and prompt templates, interrupted tool-call repair on resume, the private-config guard for context files, skills, prompts and `git_diff`, `glob_files`, `read_file` ranges, `git_status` and `git_diff` in a real repository, `todo_list` state transitions, `/compact` and `/undo` on a resumed conversation, and the agent loop against a scripted model that streams `reasoning_content` and writes Muse-style calls.
+- `test_omp_features`: Muse Glimmer `<atem:function_calls>` parsing (scalars, multi-line strings, JSON arrays and objects, XML entities, damaged and split calls), `reasoning_effort` in config and requests, session JSONL save, load, undo, listing and lookup, `AGENTS.md` discovery and the 16 KiB cap, skills and prompt templates, interrupted tool-call repair on resume, the private-config guard for context files, skills, prompts and `git_diff`, `glob_files`, `read_file` ranges, `git_status` and `git_diff` in a real repository, `todo_list` state transitions, `/compact` and `/undo` on a resumed conversation, session branches (`fork_session`, `/branch` and `/tree` through the agent, the CLI and a live conversation, resuming parent and branch separately), executable extensions (discovery precedence, manifest errors, the stdin and stdout protocol, approvals, timeouts, a `pre_tool` hook blocking a call), packages (install from a directory and a git repository, limits, discovery of skills, prompts and extensions, `pkg list` and `pkg remove`), the private-config guard for extensions and packages, the JSON-RPC server (streamed events, every method, error responses, exit codes, oversized lines), and the agent loop against a scripted model that streams `reasoning_content` and writes Muse-style calls. The tests that drive the CLI run the built `sledge` binary and skip themselves when it is not next to them.
 
 ## Project layout
 
 ```text
 src/core/      JSON, HTTP/1.1 client and server, SSE, subprocesses, DeviceShell, terminal output
 src/tools/     device_probe, gpu_info, frame_stats, thermal_watch, perfetto_capture,
-               logcat_inspect, workspace (files, glob, git, shell, apps), todo, registry (tool schemas)
-src/agent/     config, llm_client, tool_calls, prompts (system prompt, AGENTS.md), session, agent_loop
-src/server/    web_ui (HTTP routes) and web_assets (the embedded page)
+               logcat_inspect, workspace (files, glob, git, shell, apps), todo, skills, registry (tool schemas),
+               extensions (executable tools and hooks), packages (pkg install, list, remove)
+src/agent/     config, llm_client, tool_calls, prompts (system prompt, AGENTS.md), session (JSONL, branches), agent_loop
+src/server/    web_ui (HTTP routes), web_assets (the embedded page) and rpc (headless JSON-RPC)
 src/main.cpp   command line
 tests/         unit and integration tests with a small built-in test harness
 scripts/       build-android.sh, deploy-adb.sh, install-termux.sh

@@ -9,6 +9,14 @@
 //   {"type":"undo","t":...}
 //   {"type":"model","t":...,"provider":"local","model":"...","reasoning_effort":"high"}
 //
+// A branch (/branch) is a session of its own whose header also says where it came from:
+//
+//   {"type":"session",...,"parent_session":"20261222-153045-a1b2","branch_point":2,"label":"try-vulkan"}
+//
+// `branch_point` is the number of the parent's exchanges (user prompts that were not undone) copied into the
+// branch, which then starts with those messages. The three keys are optional, so files written before branching
+// existed load unchanged and an ordinary session's header does not carry them.
+//
 // Lines are only ever appended, so a crash costs at most the last line and nothing is rewritten. Loading replays
 // the file: an undo marker removes the last exchange, malformed lines are skipped. The system prompt is not stored;
 // it is rebuilt when a session continues. A tool call whose result never reached the file (a crash or kill during
@@ -25,6 +33,10 @@
 #include "agent/llm_client.hpp"
 #include "core/json.hpp"
 
+namespace sledge::tools {
+class Workspace;
+}
+
 namespace sledge::agent {
 
 struct SessionMeta {
@@ -34,6 +46,10 @@ struct SessionMeta {
     std::string provider;
     std::string model;
     std::string sledge;  // version that wrote the file
+    // Branches only: the session this one was forked from, how many of its exchanges were copied, and a name.
+    std::string parent_session;
+    int branch_point = 0;
+    std::string label;
 };
 
 struct SessionSummary {
@@ -48,6 +64,9 @@ struct SessionSummary {
     int messages = 0;          // user, assistant and tool messages that were not undone
     int tool_calls = 0;        // tool results among them
     std::string first_prompt;  // one line, at most ~120 characters
+    std::string parent_session;  // empty unless this session is a branch
+    int branch_point = 0;
+    std::string label;
 };
 
 struct LoadedSession {
@@ -70,10 +89,14 @@ int repair_interrupted_tool_calls(std::vector<Message>& messages);
 std::string default_sessions_dir();
 // Local time plus four random hex digits: 20261222-153045-a1b2 (ids sort by start time).
 std::string new_session_id();
+// The id of the session stored at `path`: the file name without ".jsonl".
+std::string session_id_from_path(const std::string& path);
 
 // Removes the last user message and everything after it (the /undo operation). Stores the removed prompt in
 // `prompt` and returns how many messages went; 0 when there is no user message.
 size_t pop_last_exchange(std::vector<Message>& history, std::string* prompt = nullptr);
+// Exchanges in `messages`: the user prompts.
+int count_exchanges(const std::vector<Message>& messages);
 
 // The append-only writer behind an open session.
 class SessionFile {
@@ -102,14 +125,50 @@ private:
 };
 
 std::optional<LoadedSession> load_session(const std::string& path, std::string* error);
-// Every session in `dir`, newest first. Files that are not sessions are ignored.
-std::vector<SessionSummary> list_sessions(const std::string& dir);
+// Every session in `dir`, newest first. Files that are not sessions are ignored, and so are Sledge's private files
+// (the config with the API keys; `guard` may be null), also through a link.
+std::vector<SessionSummary> list_sessions(const std::string& dir, const tools::Workspace* guard = nullptr);
 // Path of a session given its id, a unique id prefix, or a path to a .jsonl file.
 std::optional<std::string> find_session(const std::string& dir, std::string_view id_or_path, std::string* error);
 // The newest session started in `workspace`, else the newest of all (then `*other_workspace` is set).
 // `sessions` must be sorted newest first, as list_sessions returns them.
 std::optional<SessionSummary> latest_session(const std::vector<SessionSummary>& sessions, std::string_view workspace,
                                              bool* other_workspace);
+
+// ---- branches ---------------------------------------------------------------------------------
+
+// A branch freshly forked from a session: its file is open for appending and already holds the copied messages.
+struct ForkedSession {
+    SessionMeta meta;                // the branch's header
+    std::string path;                // <dir>/<meta.id>.jsonl
+    std::unique_ptr<SessionFile> file;
+    std::vector<Message> messages;   // what was copied from the parent, in order
+    int parent_turns = 0;            // exchanges the parent has
+};
+
+// Forks the session stored at `parent_path` into a new file in `dir`. The branch starts with the parent's first
+// `exchange_index` exchanges (0 or less: all of them), under a new id, with `parent_session`, `branch_point` and
+// the label (one line, trimmed) in its header; the rest of the header (workspace, provider, model, sledge) is
+// taken from `child`. The parent file is only read. Fails, with `*error` set, when the parent cannot be read,
+// has no exchanges, has fewer than `exchange_index`, or the branch cannot be written. A parent that is one of the
+// private files of `guard` (may be null) is refused.
+std::optional<ForkedSession> fork_session(const std::string& dir, const std::string& parent_path,
+                                          const SessionMeta& child, int exchange_index, std::string* error,
+                                          const tools::Workspace* guard = nullptr);
+
+// The arguments of `/branch [label] [turn]`: a trailing whole number is the turn, the rest is the label.
+struct BranchArgs {
+    std::string label;
+    int turn = 0;  // 0: the end of the conversation
+    std::string error;
+};
+BranchArgs parse_branch_args(std::string_view text);
+
+// The family of `current_id` (the oldest ancestor that is still saved, and every branch below it) as an ASCII
+// tree. A '*' in the first column marks `current_id`. Empty when `current_id` is not among `sessions`.
+std::string format_session_tree(const std::vector<SessionSummary>& sessions, std::string_view current_id);
+
+// ---- output formats ---------------------------------------------------------------------------
 
 // The whole conversation in the JSONL format above (for /save when no session file exists).
 std::string serialize_session(const SessionMeta& meta, const std::vector<Message>& messages);

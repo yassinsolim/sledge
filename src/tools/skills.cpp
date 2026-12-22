@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 
 #include "core/util.hpp"
+#include "tools/packages.hpp"
 
 namespace sledge::tools {
 
@@ -12,16 +13,6 @@ namespace {
 
 constexpr size_t kMaxSkillFile = 1u << 20;
 constexpr size_t kMaxDescription = 200;
-
-bool valid_name(std::string_view name) {
-    if (name.empty() || name.size() > 64 || name.front() == '.') return false;
-    for (const char c : name) {
-        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
-                        c == '_' || c == '.';
-        if (!ok) return false;
-    }
-    return true;
-}
 
 // Whitespace collapsed to single spaces, cut at kMaxDescription.
 std::string one_line(std::string_view text) {
@@ -105,27 +96,29 @@ std::string frontmatter_value(std::string_view text, std::string_view key, std::
 
 std::vector<Skill> discover_skills(const std::string& workspace_root, const std::string& home, const Workspace* guard) {
     std::vector<Skill> found;
-    const auto scan = [&](const std::string& base, bool global) {
-        const std::string dir = path_join(sledge_dir(base), "skills");
+    const auto scan = [&](const std::string& dir, bool global, const std::string& package) {
         for (const std::string& entry : list_directory(dir)) {
             const std::string path = path_join(path_join(dir, entry), "SKILL.md");
             auto text = read_allowed(path, guard, kMaxSkillFile);
             if (!text) continue;
             std::string body;
             const std::string declared = sanitize_utf8(frontmatter_value(*text, "name", &body));
-            const std::string name = valid_name(declared) ? declared : entry;
-            if (!valid_name(name)) continue;
+            const std::string name = valid_entry_name(declared) ? declared : entry;
+            if (!valid_entry_name(name)) continue;
             Skill s;
             s.name = name;
             s.description = one_line(sanitize_utf8(frontmatter_value(*text, "description")));
             if (s.description.empty()) s.description = first_text_line(sanitize_utf8(body));
             s.path = path;
             s.global = global;
+            s.package = package;
             found.push_back(std::move(s));
         }
     };
-    scan(workspace_root, false);  // first, so a workspace skill wins over a global one of the same name
-    scan(home, true);
+    // Most specific first, so a workspace skill wins over a global one and both win over a package's.
+    scan(path_join(sledge_dir(workspace_root), "skills"), false, "");
+    scan(path_join(sledge_dir(home), "skills"), true, "");
+    for (const std::string& pkg : package_dirs(home)) scan(path_join(pkg, "skills"), true, pkg.substr(pkg.find_last_of('/') + 1));
     std::vector<Skill> out;
     for (Skill& s : found) {
         if (std::none_of(out.begin(), out.end(), [&](const Skill& o) { return o.name == s.name; })) out.push_back(std::move(s));
@@ -137,12 +130,11 @@ std::vector<Skill> discover_skills(const std::string& workspace_root, const std:
 std::vector<PromptTemplate> discover_prompts(const std::string& workspace_root, const std::string& home,
                                              const Workspace* guard) {
     std::vector<PromptTemplate> out;
-    const auto scan = [&](const std::string& base, bool global) {
-        const std::string dir = path_join(sledge_dir(base), "prompts");
+    const auto scan = [&](const std::string& dir, bool global, const std::string& package) {
         for (const std::string& entry : list_directory(dir)) {
             if (entry.size() <= 3 || entry.compare(entry.size() - 3, 3, ".md") != 0) continue;
             const std::string name = entry.substr(0, entry.size() - 3);
-            if (!valid_name(name)) continue;
+            if (!valid_entry_name(name)) continue;
             if (std::any_of(out.begin(), out.end(), [&](const PromptTemplate& o) { return o.name == name; })) continue;
             const std::string path = path_join(dir, entry);
             auto text = read_allowed(path, guard, kMaxSkillFile);
@@ -151,6 +143,7 @@ std::vector<PromptTemplate> discover_prompts(const std::string& workspace_root, 
             t.name = name;
             t.path = path;
             t.global = global;
+            t.package = package;
             const std::string description = frontmatter_value(*text, "description", &t.body);
             t.body = std::string(trim(sanitize_utf8(t.body)));
             if (t.body.empty()) continue;
@@ -159,8 +152,9 @@ std::vector<PromptTemplate> discover_prompts(const std::string& workspace_root, 
             out.push_back(std::move(t));
         }
     };
-    scan(workspace_root, false);
-    scan(home, true);
+    scan(path_join(sledge_dir(workspace_root), "prompts"), false, "");
+    scan(path_join(sledge_dir(home), "prompts"), true, "");
+    for (const std::string& pkg : package_dirs(home)) scan(path_join(pkg, "prompts"), true, pkg.substr(pkg.find_last_of('/') + 1));
     std::sort(out.begin(), out.end(), [](const PromptTemplate& a, const PromptTemplate& b) { return a.name < b.name; });
     return out;
 }
