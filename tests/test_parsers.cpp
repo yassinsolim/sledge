@@ -465,6 +465,11 @@ TEST(logcat_incident_extraction) {
     const Incident* lmk = find_kind(all, "low_memory_kill");
     REQUIRE(lmk != nullptr);
     CHECK_EQ(lmk->process, std::string("com.example.bg"));
+    // Non-kill lmkd status lines from the AYN Thor must not be flagged as kills.
+    const auto non_kills = parse_logcat(
+        "12-22 07:45:53.499   512   512 E lmkd    : Not killing for medium pressure event trigger\n"
+        "12-22 07:45:53.736   512   512 E lmkd    : Not killing for medium pressure event polling check\n");
+    CHECK(extract_incidents(non_kills, "", {}).empty());
 
     const auto pids = pids_from_log(lines, "com.example.game");
     REQUIRE(!pids.empty());

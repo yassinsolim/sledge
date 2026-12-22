@@ -78,7 +78,10 @@ bool is_gles_error(const LogLine& l) {
 }
 
 bool is_lmk(const LogLine& l) {
-    return (l.tag == "lowmemorykiller" || l.tag == "lmkd") && icontains(l.message, "kill");
+    if (l.tag != "lowmemorykiller" && l.tag != "lmkd") return false;
+    if (icontains(l.message, "not killing")) return false;
+    if (l.message.starts_with("Kill '") || l.message.starts_with("Killing '")) return true;
+    return icontains(l.message, "killed '") || icontains(l.message, "sigkill");
 }
 
 }  // namespace
