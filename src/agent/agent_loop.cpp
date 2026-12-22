@@ -1,6 +1,5 @@
 #include "agent/agent_loop.hpp"
 
-#include "agent/prompts.hpp"
 #include "core/util.hpp"
 #include "tools/device_probe.hpp"
 
@@ -20,23 +19,40 @@ size_t history_size(const std::vector<Message>& history) {
     return total;
 }
 
+// The session id of a file that has no id in its header: its name without the extension.
+std::string id_from_path(const std::string& path) {
+    std::string name = path.substr(path.find_last_of('/') == std::string::npos ? 0 : path.find_last_of('/') + 1);
+    if (name.size() > 6 && name.compare(name.size() - 6, 6, ".jsonl") == 0) name.resize(name.size() - 6);
+    return name;
+}
+
 }  // namespace
 
-void compact_history(std::vector<Message>& history, size_t budget_chars) {
-    size_t total = history_size(history);
-    if (total <= budget_chars) return;
+CompactionStats compact_history(std::vector<Message>& history, size_t budget_chars, bool trim_all_old_tool_output) {
+    CompactionStats stats;
+    stats.chars_before = history_size(history);
+    stats.messages_before = history.size();
+    size_t total = stats.chars_before;
+    const auto finish = [&] {
+        stats.chars_after = history_size(history);
+        stats.messages_after = history.size();
+        return stats;
+    };
+    if (total <= budget_chars && !trim_all_old_tool_output) return finish();
 
-    // 1) Trim old tool output, oldest first, keeping the two most recent results intact.
+    // 1) Trim old tool output, oldest first, keeping the two most recent results intact. The todo list is small
+    // and is the model's plan, so it is never trimmed.
     std::vector<size_t> tool_indices;
     for (size_t i = 0; i < history.size(); ++i) {
-        if (history[i].role == Role::Tool) tool_indices.push_back(i);
+        if (history[i].role == Role::Tool && history[i].tool_name != "todo_list") tool_indices.push_back(i);
     }
-    for (size_t k = 0; k + 2 < tool_indices.size() && total > budget_chars; ++k) {
+    for (size_t k = 0; k + 2 < tool_indices.size() && (trim_all_old_tool_output || total > budget_chars); ++k) {
         Message& m = history[tool_indices[k]];
         if (m.content.size() <= 600) continue;
         const size_t before = m.content.size();
         m.content = std::string(utf8_prefix(m.content, 400)) + "\n[older tool output trimmed to fit the context window]";
         total -= before - m.content.size();
+        ++stats.tool_outputs_trimmed;
     }
 
     // 2) Drop whole exchanges (a user message up to the next one) from the front.
@@ -52,16 +68,23 @@ void compact_history(std::vector<Message>& history, size_t budget_chars) {
         if (next_user == std::string::npos) break;  // only the current exchange is left
         history.erase(history.begin() + static_cast<long>(first), history.begin() + static_cast<long>(next_user));
         total = history_size(history);
+        ++stats.exchanges_dropped;
     }
+    return finish();
 }
 
 Agent::Agent(Config cfg, const tools::ToolRegistry& registry, const DeviceShell& shell, const tools::Workspace& workspace)
     : cfg_(std::move(cfg)), registry_(registry), shell_(shell), workspace_(workspace), client_(cfg_.llm) {}
 
+const ProjectContext& Agent::project_context() const {
+    if (!context_) context_ = load_project_context(workspace_.root(), home_dir());
+    return *context_;
+}
+
 std::string Agent::system_prompt() const {
     if (device_line_.empty()) device_line_ = tools::device_summary(shell_);
     return build_system_prompt(PromptContext{device_line_, describe_privilege(cfg_.shell), workspace_.root(),
-                                             cfg_.system_prompt_extra});
+                                             cfg_.system_prompt_extra, project_context()});
 }
 
 void Agent::ensure_system_prompt() {
@@ -73,14 +96,53 @@ void Agent::ensure_system_prompt() {
     }
 }
 
-void Agent::clear() { history_.clear(); }
+void Agent::clear() {
+    history_.clear();
+    todos_.clear();
+    context_.reset();
+    last_prompt_tokens_ = -1;
+    last_completion_tokens_ = -1;
+    new_session();
+}
 
 void Agent::set_llm(const LlmSettings& llm) {
+    const bool changed = llm.provider != cfg_.llm.provider || llm.model != cfg_.llm.model ||
+                         llm.reasoning_effort != cfg_.llm.reasoning_effort;
     cfg_.llm = llm;
     client_ = LlmClient(llm);
+    if (changed && session_) session_->write_model(llm.provider, llm.model, llm.reasoning_effort);
 }
 
 void Agent::compact() { compact_history(history_, cfg_.context_budget_chars); }
+
+CompactionStats Agent::compact_now() { return compact_history(history_, cfg_.context_budget_chars / 2, true); }
+
+UndoResult Agent::undo() {
+    UndoResult r;
+    r.messages = pop_last_exchange(history_, &r.prompt);
+    r.undone = r.messages > 0;
+    if (r.undone) {
+        restore_todos();
+        if (session_) session_->write_undo();
+    }
+    return r;
+}
+
+AgentStats Agent::stats() const {
+    AgentStats s;
+    for (const Message& m : history_) {
+        if (m.role == Role::System) continue;
+        ++s.messages;
+        if (m.role == Role::User) ++s.turns;
+        s.tool_calls += static_cast<int>(m.tool_calls.size());
+    }
+    s.context_chars = history_size(history_);
+    if (history_.empty() || history_.front().role != Role::System) s.context_chars += system_prompt().size();
+    s.budget_chars = cfg_.context_budget_chars;
+    s.last_prompt_tokens = last_prompt_tokens_;
+    s.last_completion_tokens = last_completion_tokens_;
+    return s;
+}
 
 std::string Agent::tool_message(const tools::ToolResult& result) const {
     std::string text = result.data.dump();
@@ -88,13 +150,122 @@ std::string Agent::tool_message(const tools::ToolResult& result) const {
     return text;
 }
 
+void Agent::restore_todos() {
+    todos_.clear();
+    for (size_t i = history_.size(); i-- > 0;) {
+        const Message& m = history_[i];
+        if (m.role != Role::Tool || m.tool_name != "todo_list") continue;
+        auto v = json::parse(m.content);
+        if (v && !v->contains("error") && todos_.from_json(*v)) return;
+    }
+}
+
+// ---- sessions ---------------------------------------------------------------------------
+
+void Agent::new_session() {
+    session_.reset();
+    persist_warned_ = false;
+    if (sessions_dir_.empty()) {
+        session_id_.clear();
+        session_created_.clear();
+        return;
+    }
+    session_id_ = new_session_id();
+    session_created_ = iso8601_utc(wall_ms());
+}
+
+void Agent::enable_sessions(std::string dir) {
+    sessions_dir_ = std::move(dir);
+    new_session();
+}
+
+std::string Agent::session_path() const { return session_ ? session_->path() : std::string(); }
+
+SessionMeta Agent::session_meta() const {
+    SessionMeta m;
+    m.id = session_id_;
+    m.created = session_created_.empty() ? iso8601_utc(wall_ms()) : session_created_;
+    m.workspace = workspace_.root();
+    m.provider = cfg_.llm.provider;
+    m.model = cfg_.llm.model;
+    m.sledge = SLEDGE_VERSION;
+    return m;
+}
+
+void Agent::push(Message m, AgentObserver* observer) {
+    history_.push_back(std::move(m));
+    persist(history_.back(), observer);
+}
+
+void Agent::persist(const Message& m, AgentObserver* observer) {
+    if (sessions_dir_.empty() || m.role == Role::System) return;
+    std::string err;
+    if (!session_) session_ = SessionFile::create(sessions_dir_, session_meta(), &err);
+    if (session_ && session_->write_message(m)) return;
+    if (!persist_warned_ && observer) {
+        persist_warned_ = true;
+        observer->on_notice("this conversation is not being saved: " + (err.empty() ? std::string("write failed") : err));
+    }
+}
+
+bool Agent::resume(const std::string& path, std::string* error) {
+    auto loaded = load_session(path, error);
+    if (!loaded) return false;
+    std::unique_ptr<SessionFile> file;
+    if (sessions_enabled()) {
+        file = SessionFile::append_to(path, error);
+        if (!file) return false;
+    }
+    history_ = std::move(loaded->messages);
+    session_ = std::move(file);
+    persist_warned_ = false;
+    context_.reset();
+    last_prompt_tokens_ = -1;
+    last_completion_tokens_ = -1;
+    if (sessions_enabled()) {
+        session_id_ = loaded->meta.id.empty() ? id_from_path(path) : loaded->meta.id;
+        session_created_ = loaded->meta.created;
+    }
+    restore_todos();
+    if (session_ && (loaded->meta.provider != cfg_.llm.provider || loaded->meta.model != cfg_.llm.model)) {
+        session_->write_model(cfg_.llm.provider, cfg_.llm.model, cfg_.llm.reasoning_effort);
+    }
+    return true;
+}
+
+std::vector<Message> Agent::full_transcript() const {
+    if (session_) {
+        if (auto loaded = load_session(session_->path(), nullptr)) return std::move(loaded->messages);
+    }
+    std::vector<Message> out;
+    for (const Message& m : history_) {
+        if (m.role != Role::System) out.push_back(m);
+    }
+    return out;
+}
+
+bool Agent::save_transcript(const std::string& path, std::string* error) const {
+    std::string text;
+    if (session_) {
+        if (auto raw = read_text_file(session_->path(), 512u << 20)) text = std::move(*raw);
+    }
+    if (text.empty()) text = serialize_session(session_meta(), history_);
+    return write_file_atomic(path, text, error, 0600);
+}
+
+std::string Agent::export_markdown() const {
+    return agent::export_markdown(session_meta(), full_transcript(), todos_.to_json());
+}
+
+// ---- the loop ------------------------------------------------------------------------------
+
 RunResult Agent::run(const std::string& user_message, AgentObserver& observer, const std::atomic<bool>* cancel) {
     RunResult res;
     ensure_system_prompt();
     Message user;
     user.role = Role::User;
     user.content = user_message;
-    history_.push_back(std::move(user));
+    push(std::move(user), &observer);
     const json::Value tool_list = registry_.openai_tools();
     const auto cancelled = [&] { return cancel && cancel->load(); };
     std::string last_content;
@@ -104,16 +275,17 @@ RunResult Agent::run(const std::string& user_message, AgentObserver& observer, c
         compact();
         observer.on_turn_start(turn);
         StreamSink sink{[&](std::string_view s) { observer.on_content(s); },
-                        [&](std::string_view s) {
-                            if (cfg_.show_reasoning) observer.on_reasoning(s);
-                        }};
+                        [&](std::string_view s) { observer.on_reasoning(s); }};
         ChatResult r = client_.chat(history_, tool_list, &sink, cancel);
+        if (r.prompt_tokens >= 0) last_prompt_tokens_ = r.prompt_tokens;
+        if (r.completion_tokens >= 0) last_completion_tokens_ = r.completion_tokens;
         if (r.cancelled || cancelled()) {
             if (!trim(r.content).empty()) {
                 Message partial;
                 partial.role = Role::Assistant;
                 partial.content = r.content + "\n[interrupted by the user]";
-                history_.push_back(std::move(partial));
+                partial.reasoning = r.reasoning;
+                push(std::move(partial), &observer);
             }
             res.cancelled = true;
             res.final_text = r.content;
@@ -127,8 +299,9 @@ RunResult Agent::run(const std::string& user_message, AgentObserver& observer, c
         Message assistant;
         assistant.role = Role::Assistant;
         assistant.content = r.content;
+        assistant.reasoning = r.reasoning;
         assistant.tool_calls = r.tool_calls;
-        history_.push_back(std::move(assistant));
+        push(std::move(assistant), &observer);
         last_content = r.content;
         if (r.tool_calls.empty()) {
             res.final_text = r.content;
@@ -146,7 +319,9 @@ RunResult Agent::run(const std::string& user_message, AgentObserver& observer, c
             if (cancelled()) {
                 // Every call needs a result or the next request is rejected.
                 tool_msg.content = R"({"error":"cancelled by the user"})";
-                history_.push_back(std::move(tool_msg));
+                tool_msg.summary = "cancelled";
+                tool_msg.ok = false;
+                push(std::move(tool_msg), &observer);
                 continue;
             }
             ++res.tool_calls;
@@ -167,7 +342,7 @@ RunResult Agent::run(const std::string& user_message, AgentObserver& observer, c
                     }
                 }
                 if (allowed) {
-                    tools::ToolEnv env{shell_, workspace_, cancel};
+                    tools::ToolEnv env{shell_, workspace_, cancel, &todos_};
                     tr = registry_.call(call.name, call.arguments, env);
                 } else {
                     tr.ok = false;
@@ -177,7 +352,9 @@ RunResult Agent::run(const std::string& user_message, AgentObserver& observer, c
             }
             observer.on_tool_end(call, tr);
             tool_msg.content = tool_message(tr);
-            history_.push_back(std::move(tool_msg));
+            tool_msg.summary = tr.summary;
+            tool_msg.ok = tr.ok;
+            push(std::move(tool_msg), &observer);
         }
         if (cancelled()) {
             res.cancelled = true;

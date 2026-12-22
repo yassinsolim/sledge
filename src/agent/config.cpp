@@ -54,6 +54,7 @@ void apply_llm_object(LlmSettings& llm, const json::Value& o) {
     if (o.get("stream").is_bool()) llm.stream = o.get("stream").as_bool();
     if (o.get("timeout_sec").is_number()) llm.timeout_sec = static_cast<int>(o.get("timeout_sec").as_int());
     if (o.get("tool_mode").is_string()) llm.tool_mode = to_lower(o.get("tool_mode").as_string());
+    if (o.get("reasoning_effort").is_string()) llm.reasoning_effort = std::string(trim(o.get("reasoning_effort").as_string()));
     if (o.get("headers").is_object()) {
         llm.extra_headers.clear();
         for (const json::Member& m : o.get("headers").as_object()) {
@@ -74,15 +75,22 @@ void set_provider(LlmSettings& llm, std::string_view provider) {
     llm.model.clear();
     llm.tool_mode.clear();
     llm.temperature.reset();
+    llm.reasoning_effort.clear();
 }
 
 void apply_overrides(LlmSettings& llm, const std::string& provider, const std::string& url, const std::string& key,
-                     const std::string& model, const std::string& tool_mode) {
+                     const std::string& model, const std::string& tool_mode, const std::string& reasoning_effort) {
     if (!provider.empty()) set_provider(llm, provider);
     if (!url.empty()) llm.api_url = url;
     if (!key.empty()) llm.api_key = key;
     if (!model.empty()) llm.model = model;
     if (!tool_mode.empty()) llm.tool_mode = to_lower(tool_mode);
+    if (!reasoning_effort.empty()) llm.reasoning_effort = std::string(trim(reasoning_effort));
+}
+
+// "ignoring ..." message for a reasoning_effort that normalize_reasoning_effort rejected.
+std::string bad_effort_message(const std::string& value) {
+    return "unknown reasoning_effort '" + value + "' (use low, medium, high or xhigh)";
 }
 
 }  // namespace
@@ -148,6 +156,11 @@ void finalize_llm(LlmSettings& llm) {
     if (llm.timeout_sec <= 0) llm.timeout_sec = 900;
 }
 
+bool normalize_reasoning_effort(std::string& value) {
+    value = to_lower(trim(value));
+    return value.empty() || value == "low" || value == "medium" || value == "high" || value == "xhigh";
+}
+
 bool apply_profile(Config& cfg, std::string_view name, std::string* error) {
     const json::Value* p = cfg.profiles.find(name);
     if (!p || !p->is_object()) {
@@ -162,6 +175,10 @@ bool apply_profile(Config& cfg, std::string_view name, std::string* error) {
     // A profile that names a provider starts from that provider's defaults.
     if (p->get("provider").is_string()) set_provider(llm, p->get("provider").as_string());
     apply_llm_object(llm, *p);
+    if (!normalize_reasoning_effort(llm.reasoning_effort)) {
+        if (error) *error = "profile '" + std::string(name) + "': " + bad_effort_message(llm.reasoning_effort);
+        return false;
+    }
     finalize_llm(llm);
     cfg.llm = std::move(llm);
     cfg.profile = std::string(name);
@@ -182,6 +199,10 @@ Config load_config(const ConfigOverrides& ov) {
             cfg.warnings.push_back("ignoring " + cfg.config_path + ": " + (root ? "not a JSON object" : err.to_string()));
         } else {
             apply_llm_object(cfg.llm, *root);
+            if (!normalize_reasoning_effort(cfg.llm.reasoning_effort)) {
+                cfg.warnings.push_back("ignoring " + bad_effort_message(cfg.llm.reasoning_effort));
+                cfg.llm.reasoning_effort.clear();
+            }
             const json::Value& r = *root;
             if (r.get("privilege").is_string()) cfg.privilege = r.get("privilege").as_string();
             if (r.get("rish_path").is_string()) cfg.shell.rish_path = r.get("rish_path").as_string();
@@ -200,6 +221,7 @@ Config load_config(const ConfigOverrides& ov) {
             }
             if (r.get("system_prompt_extra").is_string()) cfg.system_prompt_extra = r.get("system_prompt_extra").as_string();
             if (r.get("show_reasoning").is_bool()) cfg.show_reasoning = r.get("show_reasoning").as_bool();
+            if (r.get("save_sessions").is_bool()) cfg.save_sessions = r.get("save_sessions").as_bool();
             if (r.get("profiles").is_object()) cfg.profiles = r.get("profiles");
             if (r.get("profile").is_string()) requested_profile = r.get("profile").as_string();
         }
@@ -218,8 +240,12 @@ Config load_config(const ConfigOverrides& ov) {
     }
 
     apply_overrides(cfg.llm, env("SLEDGE_PROVIDER"), env("SLEDGE_API_URL"), env("SLEDGE_API_KEY"), env("SLEDGE_MODEL"),
-                    env("SLEDGE_TOOL_MODE"));
-    apply_overrides(cfg.llm, ov.provider, ov.api_url, ov.api_key, ov.model, ov.tool_mode);
+                    env("SLEDGE_TOOL_MODE"), env("SLEDGE_REASONING_EFFORT"));
+    apply_overrides(cfg.llm, ov.provider, ov.api_url, ov.api_key, ov.model, ov.tool_mode, ov.reasoning_effort);
+    if (!normalize_reasoning_effort(cfg.llm.reasoning_effort)) {
+        cfg.warnings.push_back("ignoring " + bad_effort_message(cfg.llm.reasoning_effort));
+        cfg.llm.reasoning_effort.clear();
+    }
     finalize_llm(cfg.llm);
 
     if (!env("SLEDGE_PRIVILEGE").empty()) cfg.privilege = env("SLEDGE_PRIVILEGE");
@@ -269,6 +295,8 @@ json::Value config_json(const Config& cfg, bool redact) {
                            {"api_key", key.empty() ? json::Value() : json::Value(key)},
                            {"model", cfg.llm.model.empty() ? json::Value() : json::Value(cfg.llm.model)},
                            {"tool_mode", cfg.llm.tool_mode},
+                           {"reasoning_effort",
+                            cfg.llm.reasoning_effort.empty() ? json::Value() : json::Value(cfg.llm.reasoning_effort)},
                            {"temperature", cfg.llm.temperature ? json::Value(*cfg.llm.temperature) : json::Value()},
                            {"max_tokens", cfg.llm.max_tokens},
                            {"stream", cfg.llm.stream},
@@ -283,6 +311,7 @@ json::Value config_json(const Config& cfg, bool redact) {
         {"max_tool_output_chars", static_cast<int64_t>(cfg.max_tool_output_chars)},
         {"context_budget_chars", static_cast<int64_t>(cfg.context_budget_chars)},
         {"show_reasoning", cfg.show_reasoning},
+        {"save_sessions", cfg.save_sessions},
         {"warnings", std::move(warnings)},
     });
 }
@@ -304,6 +333,10 @@ std::string config_template() {
   "max_tokens": 4096,
   "stream": true,
   "timeout_sec": 900,
+  // How hard the model thinks: low, medium, high or xhigh. Servers that support
+  // it (Fenrir, llama-server, OpenAI, OpenRouter) receive it as `reasoning_effort`.
+  // Change it live with `/reasoning high` in chat.
+  // "reasoning_effort": "high",
 
   // How device commands run: auto, direct (adb shell / root), rish (Shizuku),
   // su (root), adb (from a computer over USB).
@@ -315,6 +348,9 @@ std::string config_template() {
   "workspace": "",
   "max_turns": 24,
   "max_tool_output_chars": 12000,
+  // Every conversation is appended to ~/.sledge/sessions/<id>.jsonl (list them
+  // with `sledge sessions`, continue with `sledge chat --continue`).
+  "save_sessions": true,
 
   // Switch with `sledge --profile NAME ...` or `/model NAME` in chat.
   "profiles": {

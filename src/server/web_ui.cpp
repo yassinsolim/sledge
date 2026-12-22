@@ -10,6 +10,7 @@
 
 #include "agent/agent_loop.hpp"
 #include "agent/prompts.hpp"
+#include "agent/session.hpp"
 #include "core/http.hpp"
 #include "core/term.hpp"
 #include "core/util.hpp"
@@ -45,9 +46,34 @@ void send_error(http::ResponseWriter& w, int status, const std::string& message)
     send_json(w, status, json::obj({{"error", message}}));
 }
 
+// The page's view of a conversation, rebuilt from the agent's history after a resume.
+json::Value transcript_view(const std::vector<agent::Message>& history) {
+    json::Value out = json::Value::array();
+    for (const agent::Message& m : history) {
+        switch (m.role) {
+            case agent::Role::System: break;
+            case agent::Role::User: out.push_back(json::obj({{"role", "user"}, {"text", m.content}})); break;
+            case agent::Role::Assistant:
+                if (!trim(m.reasoning).empty()) out.push_back(json::obj({{"role", "thinking"}, {"text", m.reasoning}}));
+                if (!trim(m.content).empty()) out.push_back(json::obj({{"role", "assistant"}, {"text", m.content}}));
+                break;
+            case agent::Role::Tool: {
+                json::Value item = json::obj({{"role", "tool"},
+                                              {"text", m.tool_name + ": " + (m.summary.empty() ? m.content : m.summary)}});
+                if (!m.ok) item.set("ok", false);
+                out.push_back(std::move(item));
+                break;
+            }
+        }
+    }
+    constexpr size_t kMaxShown = 200;
+    if (out.size() > kMaxShown) out.as_array().erase(out.as_array().begin(), out.as_array().end() - kMaxShown);
+    return out;
+}
+
 // One agent conversation shared by the dashboard.
 struct ChatSession {
-    std::mutex run_mutex;
+    std::mutex run_mutex;  // held while the agent runs, and while a request changes its state
     std::unique_ptr<agent::Agent> agent;
     std::atomic<bool> cancel{false};
     std::atomic<bool> busy{false};
@@ -59,13 +85,30 @@ struct ChatSession {
     int approval_pending = 0;
     int approval_decision = -1;
 
-    std::mutex transcript_mutex;
+    // What requests may read while the agent is running.
+    std::mutex state_mutex;
     json::Value transcript = json::Value::array();
+    json::Value todos;  // the latest todo_list result; null when there is no list
+    std::string session_id;
+    std::string reasoning_effort;
 
-    void record(const char* role, std::string text) {
-        std::lock_guard<std::mutex> lock(transcript_mutex);
-        transcript.push_back(json::obj({{"role", role}, {"text", std::move(text)}}));
+    void record(const char* role, std::string text, bool ok = true) {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        json::Value item = json::obj({{"role", role}, {"text", std::move(text)}});
+        if (!ok) item.set("ok", false);
+        transcript.push_back(std::move(item));
         if (transcript.size() > 200) transcript.as_array().erase(transcript.as_array().begin());
+    }
+    void set_todos(json::Value v) {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        todos = std::move(v);
+    }
+    // Call with run_mutex held, after the agent's history changed (new conversation, resumed session).
+    void reset_view() {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        transcript = transcript_view(agent->history());
+        todos = agent->todos().empty() ? json::Value() : agent->todos().to_json();
+        session_id = agent->session_id();
     }
 };
 
@@ -78,13 +121,20 @@ public:
         text_.append(text);
         event("content", json::obj({{"text", std::string(text)}}));
     }
-    void on_reasoning(std::string_view text) override { event("reasoning", json::obj({{"text", std::string(text)}})); }
+    void on_reasoning(std::string_view text) override {
+        thinking_.append(text);
+        event("reasoning", json::obj({{"text", std::string(text)}}));
+    }
     void on_tool_start(const agent::ToolCall& call) override {
         flush_text();
         event("tool_start", json::obj({{"id", call.id}, {"name", call.name}, {"args", call.arguments}}));
     }
     void on_tool_end(const agent::ToolCall& call, const tools::ToolResult& r) override {
-        s_.record("tool", call.name + ": " + r.summary);
+        s_.record("tool", call.name + ": " + r.summary, r.ok);
+        if (call.name == "todo_list" && r.ok) {
+            s_.set_todos(r.data);
+            event("todo", r.data);
+        }
         event("tool_end", json::obj({{"id", call.id},
                                      {"name", call.name},
                                      {"ok", r.ok},
@@ -120,7 +170,10 @@ public:
         return allowed;
     }
 
+    // Records what the model said so far (thinking first) for page reloads.
     void flush_text() {
+        if (!trim(thinking_).empty()) s_.record("thinking", thinking_);
+        thinking_.clear();
         if (!trim(text_).empty()) s_.record("assistant", text_);
         text_.clear();
     }
@@ -133,6 +186,7 @@ private:
     http::ResponseWriter& w_;
     ChatSession& s_;
     std::string text_;
+    std::string thinking_;
 };
 
 struct ServerState {
@@ -215,10 +269,9 @@ json::Value telemetry(ServerState& st) {
     return out;
 }
 
-// Called with run_mutex held. Approvals in "ask" mode go through the page.
-agent::Agent& ensure_agent(ServerState& st) {
-    if (!st.chat.agent) st.chat.agent = std::make_unique<agent::Agent>(st.cfg, st.registry, st.shell, st.workspace);
-    return *st.chat.agent;
+// Where the Sessions panel looks for saved conversations (the default location when saving is off).
+std::string sessions_dir_of(const ServerState& st) {
+    return st.opts.sessions_dir.empty() ? agent::default_sessions_dir() : st.opts.sessions_dir;
 }
 
 void handle_chat(ServerState& st, const http::Request& req, http::ResponseWriter& w) {
@@ -235,7 +288,7 @@ void handle_chat(ServerState& st, const http::Request& req, http::ResponseWriter
     }
     st.chat.busy.store(true);
     st.chat.cancel.store(false);
-    agent::Agent& ag = ensure_agent(st);
+    agent::Agent& ag = *st.chat.agent;
     st.chat.record("user", message);
     w.begin_stream(200, "text/event-stream; charset=utf-8");
     WebObserver obs(w, st.chat);
@@ -249,7 +302,8 @@ void handle_chat(ServerState& st, const http::Request& req, http::ResponseWriter
                                  {"turns", res.turns},
                                  {"tool_calls", res.tool_calls},
                                  {"cancelled", res.cancelled},
-                                 {"max_turns", res.hit_max_turns}}));
+                                 {"max_turns", res.hit_max_turns},
+                                 {"session", ag.session_id()}}));
     w.end_stream();
     st.chat.busy.store(false);
 }
@@ -287,6 +341,10 @@ int run_web_ui(const Config& cfg, const DeviceShell& shell, const tools::ToolReg
 
     ServerState st(cfg, shell, registry, workspace, opts);
     st.device = tools::device_summary(shell);
+    st.chat.agent = std::make_unique<agent::Agent>(cfg, registry, shell, workspace);
+    st.chat.agent->enable_sessions(opts.sessions_dir);
+    st.chat.session_id = st.chat.agent->session_id();
+    st.chat.reasoning_effort = cfg.llm.reasoning_effort;
     http::Server server;
     std::string err;
     if (!server.listen(opts.host, opts.port, &err)) {
@@ -312,6 +370,16 @@ int run_web_ui(const Config& cfg, const DeviceShell& shell, const tools::ToolReg
         const LlmSettings& llm = st.cfg.llm;
         std::string host;
         if (auto u = http::parse_url(llm.api_url)) host = u->host_port();
+        std::string effort, session;
+        {
+            std::lock_guard<std::mutex> lock(st.chat.state_mutex);
+            effort = st.chat.reasoning_effort;
+            session = st.chat.session_id;
+        }
+        json::Value context_files = json::Value::array();
+        for (const agent::ContextFile& f : agent::load_project_context(st.workspace.root(), home_dir()).files) {
+            context_files.push_back(f.label);
+        }
         send_json(w, 200, json::obj({{"version", SLEDGE_VERSION},
                                      {"device", st.device},
                                      {"android", st.shell.has_android()},
@@ -322,7 +390,12 @@ int run_web_ui(const Config& cfg, const DeviceShell& shell, const tools::ToolReg
                                      {"endpoint", host},
                                      {"approval", st.cfg.approval},
                                      {"workspace", st.workspace.root()},
-                                     {"busy", st.chat.busy.load()}}));
+                                     {"busy", st.chat.busy.load()},
+                                     {"reasoning_effort", effort},
+                                     {"show_reasoning", st.cfg.show_reasoning},
+                                     {"session", session},
+                                     {"sessions_saved", !st.opts.sessions_dir.empty()},
+                                     {"context_files", std::move(context_files)}}));
     });
     server.route("GET", "/api/telemetry", [&st](const http::Request& req, http::ResponseWriter& w) {
         if (!guard(st, req, w, false)) return;
@@ -390,17 +463,98 @@ int run_web_ui(const Config& cfg, const DeviceShell& shell, const tools::ToolReg
             send_error(w, 409, "the agent is busy; stop it first");
             return;
         }
-        if (st.chat.agent) st.chat.agent->clear();
-        {
-            std::lock_guard<std::mutex> tl(st.chat.transcript_mutex);
-            st.chat.transcript = json::Value::array();
+        st.chat.agent->clear();
+        st.chat.reset_view();
+        send_json(w, 200, json::obj({{"ok", true}, {"session", st.chat.agent->session_id()}}));
+    });
+    server.route("POST", "/api/chat/compact", [&st](const http::Request& req, http::ResponseWriter& w) {
+        if (!guard(st, req, w, true)) return;
+        std::unique_lock<std::mutex> lock(st.chat.run_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            send_error(w, 409, "the agent is busy; stop it first");
+            return;
         }
-        send_json(w, 200, json::obj({{"ok", true}}));
+        const agent::CompactionStats c = st.chat.agent->compact_now();
+        send_json(w, 200, json::obj({{"ok", true},
+                                     {"changed", c.changed()},
+                                     {"before_chars", static_cast<int64_t>(c.chars_before)},
+                                     {"after_chars", static_cast<int64_t>(c.chars_after)},
+                                     {"before_messages", static_cast<int64_t>(c.messages_before)},
+                                     {"after_messages", static_cast<int64_t>(c.messages_after)},
+                                     {"tool_outputs_trimmed", static_cast<int64_t>(c.tool_outputs_trimmed)},
+                                     {"exchanges_dropped", static_cast<int64_t>(c.exchanges_dropped)}}));
+    });
+    server.route("POST", "/api/chat/reasoning", [&st](const http::Request& req, http::ResponseWriter& w) {
+        if (!guard(st, req, w, true)) return;
+        auto body = json::parse(req.body);
+        std::string effort = body ? to_lower(trim(body->get("effort").as_string())) : std::string();
+        if (effort == "off" || effort == "default") effort.clear();
+        if (!normalize_reasoning_effort(effort)) {
+            send_error(w, 400, "effort must be low, medium, high or xhigh (empty: the model's default)");
+            return;
+        }
+        std::unique_lock<std::mutex> lock(st.chat.run_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            send_error(w, 409, "the agent is busy; stop it first");
+            return;
+        }
+        LlmSettings llm = st.chat.agent->config().llm;
+        llm.reasoning_effort = effort;
+        st.chat.agent->set_llm(llm);
+        {
+            std::lock_guard<std::mutex> state(st.chat.state_mutex);
+            st.chat.reasoning_effort = effort;
+        }
+        send_json(w, 200, json::obj({{"ok", true}, {"effort", effort}}));
+    });
+    server.route("GET", "/api/sessions", [&st](const http::Request& req, http::ResponseWriter& w) {
+        if (!guard(st, req, w, false)) return;
+        const std::string dir = sessions_dir_of(st);
+        json::Value list = json::Value::array();
+        for (const agent::SessionSummary& s : agent::list_sessions(dir)) list.push_back(agent::session_json(s));
+        std::string current;
+        {
+            std::lock_guard<std::mutex> lock(st.chat.state_mutex);
+            current = st.chat.session_id;
+        }
+        send_json(w, 200, json::obj({{"dir", dir},
+                                     {"saving", !st.opts.sessions_dir.empty()},
+                                     {"current", current},
+                                     {"sessions", std::move(list)}}));
+    });
+    server.route("POST", "/api/chat/resume", [&st](const http::Request& req, http::ResponseWriter& w) {
+        if (!guard(st, req, w, true)) return;
+        auto body = json::parse(req.body);
+        const std::string id = body ? body->get("id").as_string() : std::string();
+        if (id.empty()) {
+            send_error(w, 400, "id is required");
+            return;
+        }
+        std::unique_lock<std::mutex> lock(st.chat.run_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            send_error(w, 409, "the agent is busy; stop it first");
+            return;
+        }
+        std::string error;
+        auto path = agent::find_session(sessions_dir_of(st), id, &error);
+        if (!path || !st.chat.agent->resume(*path, &error)) {
+            send_error(w, 404, error);
+            return;
+        }
+        st.chat.reset_view();
+        std::lock_guard<std::mutex> state(st.chat.state_mutex);
+        send_json(w, 200, json::obj({{"ok", true},
+                                     {"session", st.chat.session_id},
+                                     {"messages", st.chat.transcript},
+                                     {"todos", st.chat.todos}}));
     });
     server.route("GET", "/api/chat/history", [&st](const http::Request& req, http::ResponseWriter& w) {
         if (!guard(st, req, w, false)) return;
-        std::lock_guard<std::mutex> lock(st.chat.transcript_mutex);
-        send_json(w, 200, json::obj({{"messages", st.chat.transcript}, {"busy", st.chat.busy.load()}}));
+        std::lock_guard<std::mutex> lock(st.chat.state_mutex);
+        send_json(w, 200, json::obj({{"messages", st.chat.transcript},
+                                     {"busy", st.chat.busy.load()},
+                                     {"todos", st.chat.todos},
+                                     {"session", st.chat.session_id}}));
     });
 
     const std::string shown_host = opts.host == "0.0.0.0" || opts.host == "::" ? "127.0.0.1" : opts.host;

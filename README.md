@@ -6,10 +6,11 @@ It measures what a game is actually doing on a handheld (frame pacing percentile
 
 Sledge is developed on an AYN Thor Max (Snapdragon 8 Gen 2, Adreno 740, Android 13) and also targets the Retroid Pocket Flip 2 (Snapdragon 865, Adreno 650). Other arm64 devices on Android 13 or newer should work.
 
-- **One binary.** About 1.4 MB for arm64, stripped, with libc++ linked in. OpenCL and Vulkan are loaded with `dlopen` at runtime, so building needs no vendor libraries.
+- **One binary.** About 1.6 MB for arm64, stripped, with libc++ linked in. OpenCL and Vulkan are loaded with `dlopen` at runtime, so building needs no vendor libraries.
 - **No dependencies.** Its own JSON parser and HTTP/1.1 client and server on POSIX sockets. HTTPS requests go through the system `curl`, so the binary carries no TLS stack or CA bundle.
 - **Real measurements.** Frame times from `gfxinfo` or SurfaceFlinger with exact p50/p90/p95/p99, jank against both the 60 Hz and 120 Hz budgets, thermal zones with throttling detection, Perfetto traces set up for games, and logcat with crashes, ANRs and Vulkan/GLES errors pulled out.
-- **Any model.** A local OpenAI-compatible server such as [Fenrir](https://github.com/yassinsolim/fenrir) or `llama-server`, or Claude, GPT, Gemini and OpenRouter. Native `tool_calls` and Qwen-style `<tool_call>` XML both work.
+- **Any model.** A local OpenAI-compatible server such as [Fenrir](https://github.com/yassinsolim/fenrir) or `llama-server`, or Claude, GPT, Gemini and OpenRouter. Native `tool_calls`, Qwen-style `<tool_call>` XML and Muse Glimmer's `<atem:function_calls>` blocks all work, and the model's thinking (`reasoning_content` or `<think>`) is shown apart from its answer.
+- **A coding-agent harness.** Conversations are saved as JSONL and can be resumed, `AGENTS.md` and `SLEDGE.md` instructions go into the system prompt, and the agent finds files with `glob_files`, reads them by line range, edits them, checks `git_status` and `git_diff`, and keeps a `todo_list` checklist that you watch live in the terminal and on the dashboard.
 - **Dual-screen dashboard.** `sledge serve` puts live thermals, clocks, FPS percentiles and the chat on the Thor's 3.92" bottom screen while the game runs on the 6" top screen.
 
 ## Contents
@@ -18,6 +19,7 @@ Sledge is developed on an AYN Thor Max (Snapdragon 8 Gen 2, Adreno 740, Android 
 - [Build](#build)
 - [Run it on the device](#run-it-on-the-device)
 - [Commands](#commands)
+- [Sessions, project instructions and the checklist](#sessions-project-instructions-and-the-checklist)
 - [Models](#models)
 - [Dual-screen workflow on the AYN Thor](#dual-screen-workflow-on-the-ayn-thor)
 - [Configuration](#configuration)
@@ -41,12 +43,13 @@ Sledge is developed on an AYN Thor Max (Snapdragon 8 Gen 2, Adreno 740, Android 
         |                     |           tool calls  |               | messages
         |                     |                       |               |
         v                     v                       |               v
-  +---------------------------------------------+     |   +---------------------------+
-  | Tools                                       |<----+   | LLM client                |
-  |   device_probe     frame_stats              |         |   OpenAI tool_calls + SSE |
-  |   thermal_watch    perfetto_capture         |         |   Qwen <tool_call> XML    |
-  |   logcat_inspect   app_control              |         |   Anthropic Messages      |
-  |   read/write/edit/list/grep, shell_exec     |         +-----+---------------+-----+
+  +---------------------------------------------+     |   +----------------------------+
+  | Tools                                       |<----+   | LLM client                 |
+  |   device_probe     frame_stats              |         |   OpenAI tool_calls + SSE  |
+  |   thermal_watch    perfetto_capture         |         |   Qwen <tool_call> XML     |
+  |   logcat_inspect   app_control              |         |   Muse <atem:...> XML      |
+  |   read/write/edit/list/glob/grep, shell_exec|         |   Anthropic Messages       |
+  |   git_status, git_diff, todo_list           |         +-----+---------------+------+
   +----------------------+----------------------+               |               |
                          v                               http:// socket   https:// curl
       +-------------------------------------+                   |               |
@@ -141,15 +144,16 @@ sledge fps [package] [--reset] [--wait-sec N] [--source auto|gfxinfo|surfaceflin
 sledge thermals [--duration N] [--interval-ms M] [--json]
 sledge trace [package] [--duration N] [--out file.pftrace] [--buffer-mb N] [--print-config]
 sledge logcat [--pkg P] [--tag T] [--priority V|D|I|W|E|F] [--lines N] [--errors-only] [--json]
-sledge ask "<prompt>" [--json]
-sledge chat
-sledge serve [--host 127.0.0.1] [--port 8787] [--open] [--display N] [--no-token]
+sledge ask "<prompt>" [--json] [--no-session]
+sledge chat [--continue | --session ID] [--no-session]
+sledge sessions [--json]
+sledge serve [--host 127.0.0.1] [--port 8787] [--open] [--display N] [--no-token] [--no-session]
 sledge tools [--json]
 sledge tool <name> ['{"json":"args"}']
 sledge config [show|init|path]
 ```
 
-Global options: `--privilege`, `--profile`, `--provider`, `--api-url`, `--model`, `--tool-mode`, `--workspace`, `--unrestricted`, `--approval ask|auto|deny` (`-y` is `--approval auto`), `--config`, `--adb-serial`, `--no-color`. Run `sledge help` for the full list.
+Global options: `--privilege`, `--profile`, `--provider`, `--api-url`, `--model`, `--tool-mode`, `--reasoning-effort low|medium|high|xhigh`, `--workspace`, `--unrestricted`, `--approval ask|auto|deny` (`-y` is `--approval auto`), `--config`, `--adb-serial`, `--no-color`. Run `sledge help` for the full list.
 
 **`probe`** prints the device inventory: model, SoC and build, CPU clusters with core types and their minimum, maximum, current and capped clocks, Adreno GPU clocks and load, OpenCL, Vulkan and GLES driver versions, memory, storage, battery and charging state, thermal zones, displays, and the privilege mode. The OpenCL and Vulkan queries run in a child process, so a misbehaving driver cannot take Sledge down; `--no-gpu-api` skips them.
 
@@ -161,10 +165,19 @@ Global options: `--privilege`, `--profile`, `--provider`, `--api-url`, `--model`
 
 **`logcat`** reads the recent log (`logcat -d`), filtered by package, tag and priority, and lists what it found: native crashes with their signal and backtrace (`SIGSEGV`, `SIGABRT`), Java crashes, ANRs, Vulkan and GLES errors, GPU faults and low-memory kills.
 
-**`ask`** runs the agent once on a prompt (`-` reads the prompt from standard input) with all tools available. **`chat`** is the interactive version, with these commands:
+**`ask`** runs the agent once on a prompt (`-` reads the prompt from standard input) with all tools available. **`chat`** is the interactive version. The model's thinking appears dimmed under a `thinking` heading while it streams, the `todo_list` checklist is redrawn whenever the agent changes it, and these commands work inside:
 
 | Command | Does |
 | --- | --- |
+| `/status` | model and tool mode, reasoning effort, session id and file, context use with a bar, turns, tool calls, todo progress, loaded `AGENTS.md` files |
+| `/sessions` | list saved conversations |
+| `/resume <id>` | continue a saved conversation (a unique start of the id or a file path will do) |
+| `/save <path>` | write the conversation as JSONL |
+| `/export <path.md>` | write a Markdown transcript: prompts, thinking in collapsed blocks, tool calls with their summaries, the todo list |
+| `/compact` | shrink the context now and report characters and messages before and after |
+| `/undo` | remove the last prompt and everything after it; the todo list goes back with it |
+| `/thinking [on\|off]` | show the model's thinking, or fold it into a one-line summary |
+| `/reasoning [low\|medium\|high\|xhigh]` | show or set the reasoning effort (`off` returns to the model's default) |
 | `/probe` | device inventory |
 | `/fps [package] [seconds]` | frame pacing of an app (default: the app on screen, 5 s) |
 | `/thermals [seconds]` | temperatures and throttling |
@@ -172,7 +185,7 @@ Global options: `--privilege`, `--profile`, `--provider`, `--api-url`, `--model`
 | `/model [name or profile]` | show or switch the model |
 | `/approve ask\|auto\|deny` | approval for shell commands and file writes |
 | `/tools` | list the agent's tools |
-| `/clear` | start a new conversation |
+| `/clear` | start a new conversation (the old one stays saved) |
 | `/quit` | exit (Ctrl+D works too) |
 
 **`serve`** starts the dashboard; see the [dual-screen workflow](#dual-screen-workflow-on-the-ayn-thor).
@@ -184,7 +197,36 @@ sledge tool frame_stats '{"package":"com.example.game","wait_sec":10}'
 sledge tool thermal_watch '{"duration_sec":60,"interval_ms":500}'
 ```
 
-The agent's tools are `device_probe`, `frame_stats`, `thermal_watch`, `perfetto_capture`, `logcat_inspect`, `read_file`, `write_file`, `edit_file`, `list_files`, `grep_files`, `shell_exec` and `app_control` (launch with cold-start time, stop, install, uninstall, clear data, package info). `sledge tools` describes each one.
+The agent's tools are `device_probe`, `frame_stats`, `thermal_watch`, `perfetto_capture`, `logcat_inspect`, `read_file`, `write_file`, `edit_file`, `list_files`, `glob_files`, `grep_files`, `git_status`, `git_diff`, `todo_list`, `shell_exec` and `app_control` (launch with cold-start time, stop, install, uninstall, clear data, package info). `sledge tools` describes each one.
+
+- **`read_file`** takes `offset` (1-based, negative counts from the end: `-50` is the last 50 lines) and `limit`, and returns `next_offset` to continue where it stopped.
+- **`glob_files`** finds files by pattern, newest first. A pattern without a `/` (`*.cpp`) matches names at any depth; one with a `/` (`src/**/*.glsl`) matches paths below the search directory, where `**` stands for any number of directories. `{a,b}` alternatives work (`*.{cpp,h}`). `.git`, `build*`, `node_modules` and similar directories are skipped.
+- **`git_status`** and **`git_diff`** are read-only views of the workspace repository (branch, ahead and behind, changed files; unified diff or `--stat`, staged, against a revision or limited to a path), so the model can look at its own changes without a shell command that needs approval.
+- **`todo_list`** is the agent's checklist: `init` writes the plan, `start` and `done` move a task along (by id or by name), `add` appends a task it discovered, `view` shows the list. Small local models stay on track with a plan they wrote down; you see it live.
+
+## Sessions, project instructions and the checklist
+
+### Sessions
+
+Every conversation is saved as it happens, one JSONL file per session, in `~/.sledge/sessions/<id>.jsonl` (`$XDG_DATA_HOME/sledge/sessions/` when that variable is set). The directory is mode 700 and the files mode 600, because transcripts hold tool output. The first line describes the session and every message, tool result, `/undo` and model change is appended after it, so a crash costs at most the last line. Ids are the local start time plus four hex digits, such as `20261222-153045-a1b2`.
+
+```sh
+sledge sessions                  # id, last change, model, turns and first prompt of every session
+sledge chat --continue           # resume the newest session of this workspace (else the newest overall, with a note)
+sledge chat --session 20261222   # resume by id; a unique start of the id is enough
+sledge chat --no-session         # do not save this conversation
+```
+
+`--no-session` (also on `ask` and `serve`) or `"save_sessions": false` turns saving off. The dashboard saves its conversation the same way and lists the saved ones under **Sessions**.
+
+### Project instructions
+
+Sledge reads `AGENTS.md` and `SLEDGE.md` from the workspace root, and the same names from `~/.sledge/`, and adds them to the system prompt under a `Project context` heading. The global files come first, so the project has the last word. Together they are capped at 16 KiB: a longer file is cut at a line boundary with a note, and files that no longer fit are left out. A file that is reachable under both names (a symlink) is loaded once. `/status` lists what was loaded, and `chat` names the files when it starts.
+
+### The checklist
+
+For multi-step work the system prompt tells the model to write a plan with `todo_list`, mark each task `start` and `done` as it goes, and `add` tasks it discovers. The list lives in the conversation: `/undo` and `/resume` restore it from the saved tool results. The terminal prints it after every change, and the dashboard shows a progress pill (`1/3 · Fix the shader`) that expands to the full list.
+
 
 ## Models
 
@@ -196,7 +238,15 @@ With no configuration, Sledge talks to `http://127.0.0.1:8080/v1/chat/completion
 sledge chat
 ```
 
-Fenrir does not implement the OpenAI `tools` field, so the local provider uses `tool_mode: xml`: the tool schemas go into the system prompt and the model answers with `<tool_call>{"name": ..., "arguments": ...}</tool_call>` blocks. Sledge also accepts Qwen3-Coder `<function=...>` blocks, fenced or bare JSON calls, and strips `<think>` reasoning from the answer, which covers the formats small local models tend to produce. Fenrir loads its model on the first request, so the first reply includes the load time.
+The local provider defaults to `tool_mode: xml`, which works with any server: the tool schemas go into the system prompt and the model answers with `<tool_call>{"name": ..., "arguments": ...}</tool_call>` blocks. Sledge also accepts Qwen3-Coder `<function=...>` blocks, Muse Glimmer `<atem:function_calls>` blocks, fenced or bare JSON calls, and strips `<think>` reasoning from the answer, which covers the formats small local models tend to produce. A server that implements the OpenAI `tools` field (`llama-server --jinja`, or a Fenrir build with tool support) can use `--tool-mode native` instead. Fenrir loads its model on the first request, so the first reply includes the load time.
+
+### Muse Glimmer 1.5 and reasoning models
+
+Muse Glimmer 1.5 writes tool calls as `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">value</atem:parameter></atem:invoke></atem:function_calls>`. Sledge parses that wherever it appears in a reply, in either tool mode: several `invoke` elements in one block, a block that arrives split across streamed chunks, and the `<|start|>assistant to=...<|message|>` header and `<|eom|>` token that Muse puts around it. XML entities in values are decoded (`&lt;`, `&amp;`, `&#47;`). When the request offered the tool schemas, a parameter typed `string` keeps its text exactly, even if that text looks like a number or like JSON, and `integer`, `boolean`, `array` and `object` parameters are read as those types. Without a schema a value is guessed: `true`, `false`, `null`, numbers that survive a round trip, and JSON arrays and objects are typed, everything else stays text. A reply that stops in the middle of a call (`max_tokens`) goes back to the model as an error that says so, so it can repeat the call with less text.
+
+The model's thinking is read from `reasoning_content` (streamed deltas and whole messages) or from `<think>...</think>` in the text, including output where the chat template opened the tag in the prompt and only `</think>` appears. The terminal shows it dimmed, the dashboard in a collapsible block, and sessions and Markdown exports keep it. It is never sent back to the model. `/thinking off` folds it into a one-line summary.
+
+`--reasoning-effort low|medium|high|xhigh` (also `SLEDGE_REASONING_EFFORT`, the `reasoning_effort` key in the config file or a profile, `/reasoning` in chat, and the selector on the dashboard) is sent as `reasoning_effort` in OpenAI-style requests. Most servers ignore a field they do not know; leave it unset for one that rejects it. The Anthropic provider does not send it.
 
 ### llama-server
 
@@ -237,7 +287,7 @@ The AYN Thor has a 6" screen on top and a 3.92" screen on the bottom. The idea i
    Without `--open`, open the printed `http://127.0.0.1:8787/#token=...` URL in any browser yourself.
 4. Launch the game on the top screen.
 
-The **Live** tab detects the game on screen (or takes a package name), and **Start** begins a rolling FPS measurement with p50, p95 and p99 frame times, jank over 8.33 ms and 16.67 ms, and a frame-time graph. Below that are CPU, GPU, skin and battery temperatures with a short history, throttling status, and per-cluster and GPU clocks, refreshed every second. The **Chat** tab is the agent, with shortcuts such as "Is it thermal throttling?" and "Why is it stuttering?", and buttons to approve or deny commands and file edits.
+The **Live** tab detects the game on screen (or takes a package name), and **Start** begins a rolling FPS measurement with p50, p95 and p99 frame times, jank over 8.33 ms and 16.67 ms, and a frame-time graph. Below that are CPU, GPU, skin and battery temperatures with a short history, throttling status, and per-cluster and GPU clocks, refreshed every second. The **Chat** tab is the agent, with shortcuts such as "Is it thermal throttling?" and "Why is it stuttering?", and buttons to approve or deny commands and file edits. The model's thinking appears in collapsible blocks that fold once the answer starts. A pill above the chat shows the agent's `todo_list` progress and the task in flight (tap it for the whole checklist). Next to it are the reasoning-effort selector, a **Thinking** toggle, **Compact** (shrinks the context and reports what it removed), **Sessions** (lists saved conversations and resumes one) and **Clear**. Reloading the page restores the conversation and the checklist.
 
 The page has no external fonts, scripts or images, so it works offline. To watch from a computer instead, run `scripts/deploy-adb.sh --forward`, start `adb shell /data/local/tmp/sledge serve`, and open the printed URL on the computer.
 
@@ -254,15 +304,17 @@ Settings are applied in this order, later ones winning: the config file, the sel
 | `SLEDGE_API_KEY` | API key (otherwise `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY` or `GEMINI_API_KEY`, by provider) |
 | `SLEDGE_MODEL` | model name |
 | `SLEDGE_TOOL_MODE` | `xml`, `native` or `auto` (xml for local servers, native for hosted APIs) |
+| `SLEDGE_REASONING_EFFORT` | `low`, `medium`, `high` or `xhigh`, sent as `reasoning_effort` |
 | `SLEDGE_PROFILE` | named profile from the config file |
 | `SLEDGE_PRIVILEGE` | `auto`, `direct`, `rish`, `su` or `adb` |
 | `SLEDGE_WORKSPACE` | directory the agent may write to |
 | `SLEDGE_APPROVAL` | `ask`, `auto` or `deny` |
 | `SLEDGE_ADB_SERIAL` | device for `--privilege adb` |
 | `SLEDGE_CONFIG` | config file path |
+| `XDG_DATA_HOME` | where sessions are saved: `$XDG_DATA_HOME/sledge/sessions` (default `~/.sledge/sessions`) |
 | `NO_COLOR` | disable colored output |
 
-API keys belong in the environment: set `api_key_env` to the variable's name rather than putting `api_key` in the file. Other config file keys: `max_tokens`, `temperature`, `stream`, `timeout_sec`, `headers` (extra HTTP headers), `rish_path`, `su_path`, `adb_path`, `max_turns` (default 24), `max_tool_output_chars`, `context_budget_chars`, `system_prompt_extra` (added to the system prompt), `show_reasoning`, `unrestricted_fs` and `profiles`.
+API keys belong in the environment: set `api_key_env` to the variable's name rather than putting `api_key` in the file. Other config file keys: `max_tokens`, `temperature`, `stream`, `timeout_sec`, `headers` (extra HTTP headers), `reasoning_effort`, `rish_path`, `su_path`, `adb_path`, `max_turns` (default 24), `max_tool_output_chars`, `context_budget_chars`, `system_prompt_extra` (added to the system prompt), `show_reasoning` (show the model's thinking, default true), `save_sessions` (default true), `unrestricted_fs` and `profiles`.
 
 ## Safety
 
@@ -281,14 +333,15 @@ scripts/deploy-adb.sh --build --tests       # the same tests on the device
 - `test_json`: parser and serializer round trips, escapes and UTF-8, number formats, malformed input, depth limits.
 - `test_parsers`: gfxinfo framestats and SurfaceFlinger latency parsing with percentile and jank math, thermal zones and throttling detection, logcat crash, ANR and graphics error extraction, OpenAI and Anthropic request building, Qwen XML and OpenAI JSON tool-call parsing, config handling and the workspace tools.
 - `test_net`: HTTP client and server, chunked encoding, Server-Sent Events, cancellation and timeouts, subprocesses, and the agent loop end to end against a scripted model server.
+- `test_omp_features`: Muse Glimmer `<atem:function_calls>` parsing (scalars, multi-line strings, JSON arrays and objects, XML entities, damaged and split calls), `reasoning_effort` in config and requests, session JSONL save, load, undo, listing and lookup, `AGENTS.md` discovery and the 16 KiB cap, `glob_files`, `read_file` ranges, `git_status` and `git_diff` in a real repository, `todo_list` state transitions, `/compact` and `/undo` on a resumed conversation, and the agent loop against a scripted model that streams `reasoning_content` and writes Muse-style calls.
 
 ## Project layout
 
 ```text
 src/core/      JSON, HTTP/1.1 client and server, SSE, subprocesses, DeviceShell, terminal output
 src/tools/     device_probe, gpu_info, frame_stats, thermal_watch, perfetto_capture,
-               logcat_inspect, workspace (files, shell, apps), registry (tool schemas)
-src/agent/     config, llm_client, tool_calls, prompts, agent_loop
+               logcat_inspect, workspace (files, glob, git, shell, apps), todo, registry (tool schemas)
+src/agent/     config, llm_client, tool_calls, prompts (system prompt, AGENTS.md), session, agent_loop
 src/server/    web_ui (HTTP routes) and web_assets (the embedded page)
 src/main.cpp   command line
 tests/         unit and integration tests with a small built-in test harness

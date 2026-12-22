@@ -24,6 +24,9 @@ struct LlmSettings {
     bool stream = true;
     int timeout_sec = 900;
     std::string tool_mode;  // auto, native, xml (empty: xml for local, native otherwise)
+    // "" (the model's default), low, medium, high or xhigh. Sent as `reasoning_effort` to OpenAI-compatible
+    // servers (Fenrir, llama-server, OpenAI, OpenRouter, Gemini); the Anthropic provider ignores it.
+    std::string reasoning_effort;
     http::Headers extra_headers;
 
     bool anthropic() const { return provider == "anthropic"; }
@@ -41,7 +44,8 @@ struct Config {
     size_t max_tool_output_chars = 12000;
     size_t context_budget_chars = 160000;
     std::string system_prompt_extra;
-    bool show_reasoning = true;
+    bool show_reasoning = true;  // whether chat/ask/the dashboard start with the model's thinking visible
+    bool save_sessions = true;   // append every conversation to ~/.sledge/sessions/<id>.jsonl
     std::string config_path;  // the file that was loaded, if any
     std::string profile;
     json::Value profiles;
@@ -59,6 +63,7 @@ struct ConfigOverrides {
     std::string workspace;
     std::string approval;
     std::string tool_mode;
+    std::string reasoning_effort;
 };
 
 std::string default_config_path();
@@ -68,6 +73,8 @@ Config load_config(const ConfigOverrides& overrides);
 bool apply_profile(Config& cfg, std::string_view name, std::string* error);
 // Fills provider-specific defaults: endpoint URL, key variable, tool mode.
 void finalize_llm(LlmSettings& llm);
+// Lower-cases `value`; false when it is not "" (the model's default), low, medium, high or xhigh.
+bool normalize_reasoning_effort(std::string& value);
 std::string infer_provider(std::string_view url);
 std::string normalize_endpoint(std::string_view url, bool anthropic);
 

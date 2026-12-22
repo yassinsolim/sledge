@@ -60,6 +60,13 @@ canvas{display:block;width:100%;height:64px;margin-top:6px}
 .msg.user{align-self:flex-end;background:#26324a;max-width:92%}
 .msg.assistant{background:#1a1e27}
 .msg.reason{color:var(--dim);font-size:11px;border-left:2px solid var(--line);border-radius:0;padding:2px 8px}
+.think{color:var(--dim);font-size:11px;border-left:2px solid var(--line);padding:2px 8px}
+.think summary{cursor:pointer;list-style:none;user-select:none}
+.think summary::-webkit-details-marker{display:none}
+.think summary::before{content:"\25B8  "}
+.think[open] summary::before{content:"\25BE  "}
+.think .body{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:3px}
+#log.nothink .think{display:none}
 .msg.err{color:var(--bad);background:#2a1618}
 .tool{font:11px/1.35 ui-monospace,Menlo,Consolas,monospace;color:var(--dim);border:1px dashed var(--line);border-radius:8px;padding:4px 8px;white-space:pre-wrap;overflow-wrap:anywhere}
 .tool.ok{border-style:solid;border-color:#2b5d3f}.tool.fail{border-style:solid;border-color:#6b2b2b}
@@ -68,6 +75,28 @@ canvas{display:block;width:100%;height:64px;margin-top:6px}
 .empty{color:var(--dim);text-align:center;margin:auto;padding:12px}
 form{display:flex;gap:6px}
 textarea{flex:1;resize:none;max-height:120px}
+[hidden]{display:none!important}
+.chatbar{display:flex;gap:6px;align-items:center;overflow-x:auto;scrollbar-width:none}
+.chatbar>*{flex:none}
+.chatbar .grow{flex:1}
+.chatbar .pill{flex:0 1 auto;min-width:0}
+.chatbar .ghost,.chatbar select{padding:4px 9px;font-size:12px}
+.chatbar .ghost.on{border-color:var(--acc);color:var(--text)}
+select{background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--text)}
+.pill{max-width:58%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border:1px solid var(--line);border-radius:999px;padding:3px 10px;background:none;color:var(--dim);font-size:12px}
+.pill.live{border-color:var(--acc);color:var(--text)}
+.pill.fin{border-color:#2b5d3f;color:var(--good)}
+.todo{display:flex;flex-direction:column;gap:3px;max-height:34%;overflow:auto}
+.todo div{display:flex;gap:6px;align-items:baseline;overflow-wrap:anywhere}
+.todo .st{flex:none;width:1.2em;text-align:center}
+.todo .done{color:var(--dim);text-decoration:line-through}
+.todo .doing{color:var(--acc);font-weight:600}
+.sess{display:flex;flex-direction:column;gap:2px;max-height:40%;overflow:auto}
+.sess .item{display:flex;gap:8px;align-items:center;padding:4px 0;border-bottom:1px solid var(--line)}
+.sess .item:last-child{border-bottom:0}
+.sess .meta{flex:1;min-width:0}
+.sess .meta b{display:block;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sess .item.cur .meta b{color:var(--acc)}
 .chips{display:flex;gap:6px;overflow-x:auto;padding-bottom:2px;scrollbar-width:none}
 .chips button{flex:none;background:none;border:1px solid var(--line);border-radius:999px;padding:3px 10px;color:var(--dim);font-size:12px}
 @media (max-width:760px){
@@ -104,11 +133,22 @@ textarea{flex:1;resize:none;max-height:120px}
   <div class="card" id="clocks"><div class="sub">waiting for telemetry...</div></div>
  </section>
  <section class="pane" id="chat">
+  <div class="chatbar">
+   <button type="button" class="pill" id="todoPill" hidden title="Task checklist">0/0</button>
+   <span class="grow"></span>
+   <select id="effort" title="How hard the model thinks"><option value="">effort: default</option><option value="low">effort: low</option><option value="medium">effort: medium</option><option value="high">effort: high</option><option value="xhigh">effort: xhigh</option></select>
+   <button type="button" class="ghost on" id="thinkBtn" title="Show or hide the model's thinking">Thinking</button>
+   <button type="button" class="ghost" id="compactBtn" title="Shrink the conversation to free context">Compact</button>
+   <button type="button" class="ghost" id="sessionsBtn" title="Saved conversations">Sessions</button>
+   <button type="button" class="ghost" id="reset" title="Start a new conversation">Clear</button>
+  </div>
+  <div class="card todo" id="todoPanel" hidden></div>
+  <div class="card sess" id="sessionsPanel" hidden></div>
   <div class="card log" id="log"><div class="empty" id="empty">Ask about frame pacing, heat, crashes or your native code.</div></div>
   <div class="chips" id="chips">
    <button type="button">Measure the game on screen for 10 s</button><button type="button">Is it thermal throttling?</button><button type="button">Why is it stuttering?</button><button type="button">Check logcat for crashes</button><button type="button">Probe this device</button>
   </div>
-  <form id="form"><textarea id="msg" rows="1" placeholder="Ask Sledge..." enterkeyhint="send"></textarea><button class="act" id="send" type="submit">Send</button><button class="ghost" id="reset" type="button" title="Clear the conversation">Clear</button></form>
+  <form id="form"><textarea id="msg" rows="1" placeholder="Ask Sledge..." enterkeyhint="send"></textarea><button class="act" id="send" type="submit">Send</button></form>
  </section>
 </main>
 <script>
@@ -366,6 +406,94 @@ function append(el, text) {
   if (stick) log.scrollTop = log.scrollHeight;
 }
 
+// The model's thinking: a collapsible block that stays open while it streams and folds once the answer starts.
+function addThinking(text, open) {
+  const empty = $("empty");
+  if (empty) empty.remove();
+  const stick = nearBottom();
+  const d = document.createElement("details");
+  d.className = "think";
+  d.open = open;
+  const head = document.createElement("summary");
+  const body = document.createElement("div");
+  body.className = "body";
+  body.textContent = text || "";
+  d.append(head, body);
+  head.textContent = "thinking";
+  log.appendChild(d);
+  if (stick) log.scrollTop = log.scrollHeight;
+  return d;
+}
+function appendThinking(d, text) { append(d.lastChild, text); }
+function foldThinking(d) {
+  if (!d) return;
+  d.open = false;
+  d.firstChild.textContent = "thinking \u00b7 " + d.lastChild.textContent.length + " chars";
+}
+
+let showThinking = true;
+function applyThinking() {
+  log.classList.toggle("nothink", !showThinking);
+  $("thinkBtn").classList.toggle("on", showThinking);
+}
+$("thinkBtn").addEventListener("click", () => {
+  showThinking = !showThinking;
+  localStorage.setItem("sledge-thinking", showThinking ? "on" : "off");
+  applyThinking();
+});
+
+// The agent's task checklist (todo_list): a pill with progress and the task in flight, expandable to the list.
+function renderTodos(list) {
+  const pill = $("todoPill"), panel = $("todoPanel");
+  const items = list && Array.isArray(list.items) ? list.items : [];
+  if (!items.length) {
+    pill.hidden = true;
+    panel.hidden = true;
+    panel.textContent = "";
+    return;
+  }
+  const done = items.filter((i) => i.status === "done").length;
+  const doing = items.find((i) => i.status === "in_progress");
+  pill.hidden = false;
+  pill.textContent = "\u2630 " + done + "/" + items.length + (doing ? " \u00b7 " + doing.text : "");
+  pill.classList.toggle("live", !!doing);
+  pill.classList.toggle("fin", done === items.length);
+  panel.textContent = "";
+  for (const it of items) {
+    const row = document.createElement("div");
+    row.className = it.status === "done" ? "done" : it.status === "in_progress" ? "doing" : "";
+    const mark = document.createElement("span");
+    mark.className = "st";
+    mark.textContent = it.status === "done" ? "\u2713" : it.status === "in_progress" ? "\u25B6" : "\u25CB";
+    const label = document.createElement("span");
+    label.textContent = it.text;
+    row.append(mark, label);
+    panel.appendChild(row);
+  }
+}
+$("todoPill").addEventListener("click", () => { $("todoPanel").hidden = !$("todoPanel").hidden; });
+
+// Rebuilds the log from a saved transcript (a resumed session or a page reload).
+function renderTranscript(messages) {
+  log.textContent = "";
+  if (!messages.length) {
+    const e = document.createElement("div");
+    e.className = "empty";
+    e.id = "empty";
+    e.textContent = "Ask about frame pacing, heat, crashes or your native code.";
+    log.appendChild(e);
+    return;
+  }
+  for (const m of messages) {
+    if (m.role === "thinking") foldThinking(addThinking(m.text, false));
+    else if (m.role === "user") add("msg user", m.text);
+    else if (m.role === "tool") add("tool " + (m.ok === false ? "fail" : "ok"), (m.ok === false ? "\u2717 " : "\u2713 ") + m.text);
+    else if (m.role === "error") add("msg err", m.text);
+    else add("msg assistant", m.text);
+  }
+  log.scrollTop = log.scrollHeight;
+}
+
 let running = false;
 function setRunning(on) {
   running = on;
@@ -400,7 +528,7 @@ async function send(text) {
   add("msg user", text);
   setRunning(true);
   let bubble = null;
-  let reason = null;
+  let thinking = null;
   const toolEls = new Map();
   try {
     const res = await api("/api/chat", { method: "POST", json: { message: text } });
@@ -424,28 +552,36 @@ async function send(text) {
         if (!data) continue;
         const d = JSON.parse(data);
         if (event === "content") {
+          foldThinking(thinking);
+          thinking = null;
           if (!bubble) bubble = add("msg assistant");
           append(bubble, d.text);
-          reason = null;
         } else if (event === "reasoning") {
-          if (!reason) reason = add("msg reason");
-          append(reason, d.text);
-        } else if (event === "tool_start") {
+          if (!thinking) thinking = addThinking("", true);
           bubble = null;
-          reason = null;
+          appendThinking(thinking, d.text);
+        } else if (event === "tool_start") {
+          foldThinking(thinking);
+          bubble = null;
+          thinking = null;
           toolEls.set(d.id, add("tool", "\u2699 " + d.name + " " + JSON.stringify(d.args)));
         } else if (event === "tool_end") {
           const el = toolEls.get(d.id) || add("tool");
           el.textContent = (d.ok ? "\u2713 " : "\u2717 ") + d.name + " \u00b7 " + (d.elapsed_ms / 1000).toFixed(1) + " s\n" + d.summary;
           el.classList.add(d.ok ? "ok" : "fail");
+        } else if (event === "todo") {
+          renderTodos(d);
         } else if (event === "approval") {
           showApproval(d);
         } else if (event === "notice") {
           add("msg reason", d.text);
         } else if (event === "error") {
           add("msg err", d.message);
-        } else if (event === "done" && d.cancelled) {
-          add("msg reason", "stopped");
+        } else if (event === "done") {
+          foldThinking(thinking);
+          thinking = null;
+          if (d.cancelled) add("msg reason", "stopped");
+          if (d.max_turns) add("msg reason", "stopped after the turn limit; send another message to continue");
         }
       }
     }
@@ -478,7 +614,80 @@ $("form").addEventListener("submit", (e) => {
 $("reset").addEventListener("click", async () => {
   try {
     await post("/api/chat/reset");
-    log.textContent = "";
+    renderTranscript([]);
+    renderTodos(null);
+    $("sessionsPanel").hidden = true;
+  } catch (e) {
+    add("msg err", e.message);
+  }
+});
+const kchars = (n) => n >= 10000 ? (n / 1000).toFixed(1) + "k" : String(n);
+$("compactBtn").addEventListener("click", async () => {
+  try {
+    const r = await (await post("/api/chat/compact")).json();
+    add("msg reason", r.changed
+      ? "compacted: " + kchars(r.before_chars) + " \u2192 " + kchars(r.after_chars) + " chars, " + r.before_messages + " \u2192 " + r.after_messages + " messages"
+      : "nothing to compact (" + kchars(r.before_chars) + " chars, " + r.before_messages + " messages)");
+  } catch (e) {
+    add("msg err", e.message);
+  }
+});
+$("effort").addEventListener("change", async () => {
+  try {
+    await post("/api/chat/reasoning", { effort: $("effort").value });
+  } catch (e) {
+    add("msg err", e.message);
+    status();
+  }
+});
+$("sessionsBtn").addEventListener("click", async () => {
+  const panel = $("sessionsPanel");
+  if (!panel.hidden) { panel.hidden = true; return; }
+  try {
+    const r = await getJSON("/api/sessions");
+    panel.textContent = "";
+    if (!r.saving) {
+      const note = document.createElement("div");
+      note.className = "sub";
+      note.textContent = "Saving is off for this run; these are the conversations already on disk.";
+      panel.appendChild(note);
+    }
+    if (!r.sessions.length) {
+      const none = document.createElement("div");
+      none.className = "sub";
+      none.textContent = "No saved conversations yet.";
+      panel.appendChild(none);
+    }
+    for (const s of r.sessions) {
+      const item = document.createElement("div");
+      item.className = "item" + (s.id === r.current ? " cur" : "");
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      const title = document.createElement("b");
+      title.textContent = s.first_prompt || s.id;
+      const info = document.createElement("span");
+      info.className = "sub";
+      info.textContent = s.updated.replace("T", " ").replace("Z", " UTC") + " \u00b7 " + (s.model || s.provider) + " \u00b7 " + s.turns + " turns \u00b7 " + s.tool_calls + " tool calls";
+      meta.append(title, info);
+      const open = document.createElement("button");
+      open.type = "button";
+      open.className = "ghost";
+      open.textContent = s.id === r.current ? "Current" : "Resume";
+      open.disabled = s.id === r.current;
+      open.addEventListener("click", async () => {
+        try {
+          const loaded = await (await post("/api/chat/resume", { id: s.id })).json();
+          panel.hidden = true;
+          renderTranscript(loaded.messages || []);
+          renderTodos(loaded.todos);
+        } catch (e) {
+          add("msg err", e.message);
+        }
+      });
+      item.append(meta, open);
+      panel.appendChild(item);
+    }
+    panel.hidden = false;
   } catch (e) {
     add("msg err", e.message);
   }
@@ -492,7 +701,10 @@ async function status() {
   try {
     const s = await getJSON("/api/status");
     $("dev").textContent = s.device + " \u00b7 " + s.privilege + " \u00b7 " + s.provider + (s.model ? " " + s.model : "");
-    $("dev").title = s.privilege_detail + " | " + s.endpoint + " | " + s.workspace;
+    $("dev").title = s.privilege_detail + " | " + s.endpoint + " | " + s.workspace +
+      (s.context_files.length ? " | context: " + s.context_files.join(", ") : "") + (s.session ? " | session " + s.session : "");
+    if (document.activeElement !== $("effort")) $("effort").value = s.reasoning_effort || "";
+    if (localStorage.getItem("sledge-thinking") === null) { showThinking = !!s.show_reasoning; applyThinking(); }
   } catch (e) {
     $("dev").textContent = e.message;
   }
@@ -500,13 +712,13 @@ async function status() {
 async function loadHistory() {
   try {
     const h = await getJSON("/api/chat/history");
-    for (const m of h.messages || []) {
-      const cls = m.role === "user" ? "msg user" : m.role === "tool" ? "tool ok" : m.role === "error" ? "msg err" : "msg assistant";
-      add(cls, m.text);
-    }
+    if ((h.messages || []).length) renderTranscript(h.messages);
+    renderTodos(h.todos);
   } catch (_) { /* first load */ }
 }
 window.addEventListener("resize", () => { drawTemps(); drawFrames(lastFrames); });
+showThinking = localStorage.getItem("sledge-thinking") !== "off";
+applyThinking();
 status();
 telemetry();
 loadHistory();

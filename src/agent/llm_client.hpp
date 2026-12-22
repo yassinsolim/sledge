@@ -21,9 +21,12 @@ const char* role_name(Role r);
 struct Message {
     Role role = Role::User;
     std::string content;
+    std::string reasoning;             // assistant: the model's thinking, kept for display and transcripts only
     std::vector<ToolCall> tool_calls;  // assistant
     std::string tool_call_id;          // tool result
     std::string tool_name;             // tool result
+    std::string summary;               // tool result: the one-line summary shown to the user
+    bool ok = true;                    // tool result: false when the tool reported an error
 };
 
 struct ChatResult {

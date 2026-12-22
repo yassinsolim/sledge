@@ -357,6 +357,152 @@ bool glob_match(std::string_view pattern, std::string_view name) {
     return p == pattern.size();
 }
 
+namespace {
+
+bool match_segments(const std::vector<std::string_view>& pat, size_t pi, const std::vector<std::string_view>& seg,
+                    size_t si, std::vector<signed char>& memo) {
+    signed char& slot = memo[pi * (seg.size() + 1) + si];
+    if (slot >= 0) return slot == 1;
+    bool ok = false;
+    if (pi == pat.size()) {
+        ok = si == seg.size();
+    } else if (pat[pi] == "**") {
+        if (pi + 1 == pat.size()) {
+            ok = si < seg.size();
+        } else {
+            for (size_t k = si; k <= seg.size() && !ok; ++k) ok = match_segments(pat, pi + 1, seg, k, memo);
+        }
+    } else {
+        ok = si < seg.size() && glob_match(pat[pi], seg[si]) && match_segments(pat, pi + 1, seg, si + 1, memo);
+    }
+    slot = ok ? 1 : 0;
+    return ok;
+}
+
+void expand_braces_into(std::string_view p, size_t limit, std::vector<std::string>& out) {
+    if (out.size() >= limit) return;
+    for (size_t open = p.find('{'); open != std::string_view::npos; open = p.find('{', open + 1)) {
+        int depth = 0;
+        size_t close = std::string_view::npos;
+        bool has_comma = false;
+        for (size_t j = open; j < p.size(); ++j) {
+            if (p[j] == '{') {
+                ++depth;
+            } else if (p[j] == '}') {
+                if (--depth == 0) {
+                    close = j;
+                    break;
+                }
+            } else if (p[j] == ',' && depth == 1) {
+                has_comma = true;
+            }
+        }
+        if (close == std::string_view::npos || !has_comma) continue;  // a literal brace
+        const std::string_view prefix = p.substr(0, open);
+        const std::string_view suffix = p.substr(close + 1);
+        const std::string_view inner = p.substr(open + 1, close - open - 1);
+        size_t start = 0;
+        int level = 0;
+        for (size_t j = 0; j <= inner.size(); ++j) {
+            const bool at_end = j == inner.size();
+            if (!at_end && inner[j] == '{') ++level;
+            if (!at_end && inner[j] == '}') --level;
+            if (at_end || (inner[j] == ',' && level == 0)) {
+                std::string alt(prefix);
+                alt.append(inner.substr(start, j - start));
+                alt.append(suffix);
+                expand_braces_into(alt, limit, out);
+                start = j + 1;
+            }
+        }
+        return;
+    }
+    out.emplace_back(p);
+}
+
+void append_utf8(std::string& out, uint32_t cp) {
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+}  // namespace
+
+bool glob_match_path(std::string_view pattern, std::string_view path) {
+    const auto pat = split(pattern, '/', true);
+    const auto seg = split(path, '/', true);
+    std::vector<signed char> memo((pat.size() + 1) * (seg.size() + 1), -1);
+    return match_segments(pat, 0, seg, 0, memo);
+}
+
+std::vector<std::string> expand_braces(std::string_view pattern, size_t limit) {
+    std::vector<std::string> out;
+    expand_braces_into(pattern, limit, out);
+    return out;
+}
+
+std::string xml_unescape(std::string_view s) {
+    if (s.find('&') == std::string_view::npos) return std::string(s);
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        if (s[i] != '&') {
+            out.push_back(s[i++]);
+            continue;
+        }
+        // Entity names are short; do not scan a whole file for the ';'.
+        const size_t semi = s.substr(i + 1, 10).find(';');
+        const std::string_view entity = semi == std::string_view::npos ? std::string_view() : s.substr(i + 1, semi);
+        bool decoded = true;
+        if (entity == "amp") {
+            out.push_back('&');
+        } else if (entity == "lt") {
+            out.push_back('<');
+        } else if (entity == "gt") {
+            out.push_back('>');
+        } else if (entity == "quot") {
+            out.push_back('"');
+        } else if (entity == "apos") {
+            out.push_back('\'');
+        } else if (entity.size() >= 2 && entity[0] == '#') {
+            const bool hex = entity[1] == 'x' || entity[1] == 'X';
+            std::optional<uint64_t> cp;
+            if (hex) {
+                cp = parse_hex(entity.substr(2));
+            } else if (entity.substr(1).find_first_not_of("0123456789") == std::string_view::npos) {
+                if (auto n = parse_int(entity.substr(1)); n && *n > 0) cp = static_cast<uint64_t>(*n);
+            }
+            if (cp && *cp > 0 && *cp <= 0x10FFFF && !(*cp >= 0xD800 && *cp <= 0xDFFF)) {
+                append_utf8(out, static_cast<uint32_t>(*cp));
+            } else {
+                decoded = false;
+            }
+        } else {
+            decoded = false;
+        }
+        if (!decoded) {
+            out.push_back('&');
+            ++i;
+            continue;
+        }
+        i += semi + 2;  // '&', the entity, ';'
+    }
+    return out;
+}
+
 // ---- filesystem --------------------------------------------------------------
 
 std::optional<std::string> read_text_file(const std::string& path, size_t max_bytes) {
@@ -545,6 +691,15 @@ std::string timestamp_for_filename() {
     char buf[32];
     std::strftime(buf, sizeof(buf), "%Y%m%d-%H%M%S", &t);
     return buf;
+}
+
+std::string local_time_string(int64_t wall_ms_value, const char* format) {
+    const time_t secs = static_cast<time_t>(wall_ms_value / 1000);
+    tm t{};
+    ::localtime_r(&secs, &t);
+    char buf[96];
+    const size_t n = std::strftime(buf, sizeof(buf), format, &t);
+    return std::string(buf, n);
 }
 
 void sleep_ms(int64_t ms) {

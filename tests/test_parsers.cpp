@@ -488,7 +488,7 @@ TEST(logcat_incident_extraction) {
 // ---- tool calls ----------------------------------------------------------------------------
 
 TEST(qwen_json_tool_calls) {
-    const auto ext = ag::extract_xml_tool_calls(
+    const auto ext = ag::parse_inline_tool_calls(
         "Let me check.\n<tool_call>\n{\"name\": \"frame_stats\", \"arguments\": {\"package\": \"com.x\", \"wait_sec\": 5}}\n"
         "</tool_call>\n<tool_call>\n{\"name\": \"thermal_watch\", \"arguments\": {}}\n</tool_call>",
         {});
@@ -504,18 +504,18 @@ TEST(qwen_json_tool_calls) {
 }
 
 TEST(qwen3_coder_function_blocks) {
-    const auto ext = ag::extract_xml_tool_calls(
-        "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.cpp\n</parameter>\n<parameter=start_line>\n10\n"
+    const auto ext = ag::parse_inline_tool_calls(
+        "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.cpp\n</parameter>\n<parameter=offset>\n10\n"
         "</parameter>\n<parameter=content>\nline one\n  line two\n</parameter>\n</function>\n</tool_call>",
         {});
     REQUIRE(ext.calls.size() == 1);
     CHECK_EQ(ext.calls[0].name, std::string("read_file"));
     CHECK_EQ(ext.calls[0].arguments["path"].as_string(), std::string("src/main.cpp"));
-    CHECK(ext.calls[0].arguments["start_line"].is_int());
-    CHECK_EQ(ext.calls[0].arguments["start_line"].as_int(), 10);
+    CHECK(ext.calls[0].arguments["offset"].is_int());
+    CHECK_EQ(ext.calls[0].arguments["offset"].as_int(), 10);
     CHECK_EQ(ext.calls[0].arguments["content"].as_string(), std::string("line one\n  line two"));
     CHECK(ext.text.empty());
-    const auto bare = ag::extract_xml_tool_calls("<function=device_probe>\n</function>\n</tool_call> done", {});
+    const auto bare = ag::parse_inline_tool_calls("<function=device_probe>\n</function>\n</tool_call> done", {});
     REQUIRE(bare.calls.size() == 1);
     CHECK_EQ(bare.calls[0].name, std::string("device_probe"));
     CHECK_EQ(bare.text, std::string("done"));
@@ -533,21 +533,21 @@ TEST(think_blocks_and_bare_calls) {
     CHECK_EQ(t3, std::string("plain"));
 
     const std::vector<std::string> known = {"device_probe", "frame_stats"};
-    auto bare = ag::extract_xml_tool_calls("```json\n{\"name\": \"frame_stats\", \"parameters\": {\"package\": \"a.b\"}}\n```", known);
+    auto bare = ag::parse_inline_tool_calls("```json\n{\"name\": \"frame_stats\", \"parameters\": {\"package\": \"a.b\"}}\n```", known);
     REQUIRE(bare.calls.size() == 1);
     CHECK_EQ(bare.calls[0].arguments["package"].as_string(), std::string("a.b"));
     CHECK(bare.text.empty());
-    auto unknown = ag::extract_xml_tool_calls("{\"name\": \"rm_rf\", \"arguments\": {}}", known);
+    auto unknown = ag::parse_inline_tool_calls("{\"name\": \"rm_rf\", \"arguments\": {}}", known);
     CHECK(unknown.calls.empty());
     CHECK_EQ(unknown.text, std::string("{\"name\": \"rm_rf\", \"arguments\": {}}"));
-    auto llama = ag::extract_xml_tool_calls("<|python_tag|>{\"name\": \"device_probe\", \"parameters\": {}}", known);
+    auto llama = ag::parse_inline_tool_calls("<|python_tag|>{\"name\": \"device_probe\", \"parameters\": {}}", known);
     REQUIRE(llama.calls.size() == 1);
-    auto with_reason = ag::extract_xml_tool_calls("<think>plan</think><tool_call>{\"name\":\"device_probe\"}</tool_call>", {});
+    auto with_reason = ag::parse_inline_tool_calls("<think>plan</think><tool_call>{\"name\":\"device_probe\"}</tool_call>", {});
     REQUIRE(with_reason.calls.size() == 1);
     CHECK_EQ(with_reason.reasoning, std::string("plan"));
     CHECK(with_reason.calls[0].arguments.is_object());
 
-    auto broken = ag::extract_xml_tool_calls("<tool_call>{not json at all</tool_call>", {});
+    auto broken = ag::parse_inline_tool_calls("<tool_call>{not json at all</tool_call>", {});
     REQUIRE(broken.calls.size() == 1);
     CHECK(!broken.calls[0].error.empty());
     CHECK(ag::has_tool_call_markup("x <tool_call> y"));
@@ -890,7 +890,7 @@ TEST(workspace_file_tools) {
     json::Value r = ws.read_file("src/main.cpp", 2, 1);
     CHECK_EQ(r["total_lines"].as_int(), 3);
     CHECK_EQ(r["content"].as_string(), std::string("     2\t  return 0;\n"));
-    CHECK_EQ(r["next_start_line"].as_int(), 3);
+    CHECK_EQ(r["next_offset"].as_int(), 3);
 
     json::Value e = ws.edit_file("src/main.cpp", "return 0;", "return 42;", false);
     CHECK_EQ(e["replacements"].as_int(), 1);

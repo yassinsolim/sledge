@@ -45,10 +45,12 @@ add_library(sledge_core STATIC
   src/tools/perfetto_capture.cpp
   src/tools/logcat_inspect.cpp
   src/tools/workspace.cpp
+  src/tools/todo.cpp
   src/tools/registry.cpp
   src/agent/config.cpp
   src/agent/tool_calls.cpp
   src/agent/llm_client.cpp
+  src/agent/session.cpp
   src/agent/agent_loop.cpp
   src/agent/prompts.cpp
   src/server/web_ui.cpp
@@ -106,7 +108,7 @@ install(TARGETS sledge RUNTIME DESTINATION bin)
 
 if(SLEDGE_BUILD_TESTS)
   enable_testing()
-  foreach(test_name test_json test_parsers test_net)
+  foreach(test_name test_json test_parsers test_net test_omp_features)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE sledge_core)
     target_include_directories(${test_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)

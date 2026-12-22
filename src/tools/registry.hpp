@@ -9,6 +9,7 @@
 
 #include "core/device_shell.hpp"
 #include "core/json.hpp"
+#include "tools/todo.hpp"
 #include "tools/workspace.hpp"
 
 namespace sledge::tools {
@@ -17,6 +18,7 @@ struct ToolEnv {
     const DeviceShell& shell;
     const Workspace& workspace;
     const std::atomic<bool>* cancel = nullptr;
+    TodoList* todos = nullptr;  // the conversation's checklist (todo_list); null outside an agent conversation
 };
 
 struct ToolResult {
@@ -55,7 +57,7 @@ private:
 ToolRegistry build_default_registry();
 
 // Validates `args` against a schema's required fields and coerces loosely typed
-// values ("5" -> 5, "true" -> true) that small local models tend to emit.
+// values ("5" -> 5, "true" -> true, a JSON array in a string -> the array) that small local models tend to emit.
 json::Value coerce_arguments(const json::Value& schema, const json::Value& args, std::string* error);
 
 }  // namespace sledge::tools

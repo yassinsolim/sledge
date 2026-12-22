@@ -320,6 +320,7 @@ json::Value LlmClient::build_openai(const std::vector<Message>& messages, const 
     if (stream && (s_.provider == "local" || s_.provider == "openai" || s_.provider == "openrouter")) {
         req.set("stream_options", json::obj({{"include_usage", true}}));
     }
+    if (!s_.reasoning_effort.empty()) req.set("reasoning_effort", s_.reasoning_effort);
     if (!xml && !tools.empty()) {
         req.set("tools", tools);
         req.set("tool_choice", "auto");
@@ -423,7 +424,7 @@ void LlmClient::postprocess(ChatResult& r, const json::Value& tools) const {
     if (xml_tools()) {
         for (const json::Value& t : tools.as_array()) known.push_back(t.get("function").get("name").as_string());
     }
-    XmlExtraction ext = extract_xml_tool_calls(r.content, known);
+    InlineExtraction ext = parse_inline_tool_calls(r.content, known, tools);
     if (ext.calls.empty()) return;
     r.tool_calls = std::move(ext.calls);
     r.content = std::move(ext.text);

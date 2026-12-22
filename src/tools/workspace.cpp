@@ -1,6 +1,7 @@
 #include "tools/workspace.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
@@ -21,6 +22,9 @@ namespace {
 constexpr size_t kReadBudget = 10000;      // bytes of file content per read_file call
 constexpr size_t kMaxLineChars = 500;
 constexpr uintmax_t kMaxGrepFileBytes = 4u << 20;
+constexpr size_t kMaxGlobScan = 200000;    // files visited by one glob_files call
+constexpr size_t kGitDiffBytes = 24000;
+constexpr size_t kGitStatusFiles = 200;
 
 json::Value error(std::string msg) { return json::obj({{"error", std::move(msg)}}); }
 
@@ -159,7 +163,8 @@ json::Value Workspace::read_file(std::string_view path, int64_t start_line, int6
     }
     const auto lines = split_lines(*content);
     const int64_t total = static_cast<int64_t>(lines.size());
-    const int64_t start = std::max<int64_t>(1, start_line);
+    // A negative start counts from the end: -50 is the last 50 lines.
+    const int64_t start = std::max<int64_t>(1, start_line < 0 ? total + start_line + 1 : start_line);
     const int64_t limit = std::clamp<int64_t>(max_lines <= 0 ? 400 : max_lines, 1, 4000);
     std::string out;
     int64_t line_no = start;
@@ -180,7 +185,11 @@ json::Value Workspace::read_file(std::string_view path, int64_t start_line, int6
                                {"start_line", start},
                                {"end_line", line_no - 1},
                                {"content", sanitize_utf8(out)}});
-    if (truncated || line_no <= total) r.set("next_start_line", line_no);
+    if (truncated || line_no <= total) r.set("next_offset", line_no);
+    if (start > total && total > 0) {
+        r.set("note", strf("offset %lld is past the end of the file (%lld lines)", static_cast<long long>(start),
+                           static_cast<long long>(total)));
+    }
     return r;
 }
 
@@ -349,6 +358,77 @@ json::Value Workspace::grep_files(std::string_view pattern, std::string_view pat
     return out;
 }
 
+json::Value Workspace::glob_files(std::string_view pattern, std::string_view path, int64_t max_results) const {
+    std::string err;
+    auto p = resolve(path, false, &err);
+    if (!p) return error(err);
+    if (!is_directory(*p)) return error(*p + " is not a directory");
+    std::string pat(trim(pattern));
+    if (pat.empty()) return error("pattern must not be empty");
+    if (pat.front() == '/') {
+        // An absolute pattern is fine when it points below the search directory.
+        const std::string prefix = *p == "/" ? std::string("/") : *p + "/";
+        if (pat.compare(0, prefix.size(), prefix) != 0) {
+            return error("pattern must be relative to " + *p + " (set path to search elsewhere): " + pat);
+        }
+        pat.erase(0, prefix.size());
+    }
+    while (pat.rfind("./", 0) == 0) pat.erase(0, 2);
+    if (pat.empty() || pat.back() == '/') pat += "**";  // "src/" means everything below src
+    const std::vector<std::string> patterns = expand_braces(pat);
+    const size_t limit = static_cast<size_t>(std::clamp<int64_t>(max_results <= 0 ? 200 : max_results, 1, 2000));
+
+    struct Hit {
+        fs::file_time_type mtime;
+        std::string shown;
+    };
+    std::vector<Hit> hits;
+    size_t scanned = 0;
+    bool scan_limited = false;
+    std::error_code ec;
+    fs::recursive_directory_iterator it(*p, fs::directory_options::skip_permission_denied, ec);
+    for (; !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        std::error_code ec2;
+        const fs::directory_entry& entry = *it;
+        const std::string name = entry.path().filename().string();
+        if (entry.is_directory(ec2)) {
+            if (!entry.is_symlink(ec2) && skip_dir_name(name)) it.disable_recursion_pending();
+            continue;
+        }
+        if (!entry.is_regular_file(ec2)) continue;
+        if (++scanned > kMaxGlobScan) {
+            scan_limited = true;
+            break;
+        }
+        const std::string rel = display_path(*p, entry.path());
+        bool hit = false;
+        for (const std::string& g : patterns) {
+            hit = hit || (g.find('/') == std::string::npos ? glob_match(g, name) : glob_match_path(g, rel));
+        }
+        if (!hit) continue;
+        hits.push_back(Hit{entry.last_write_time(ec2), display_path(root_, entry.path())});
+    }
+    std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
+        return a.mtime != b.mtime ? a.mtime > b.mtime : a.shown < b.shown;
+    });
+
+    json::Value files = json::Value::array();
+    for (size_t i = 0; i < hits.size() && i < limit; ++i) files.push_back(sanitize_utf8(hits[i].shown));
+    json::Value out = json::obj({{"files", std::move(files)},
+                                 {"count", static_cast<int64_t>(std::min(hits.size(), limit))},
+                                 {"total_matches", static_cast<int64_t>(hits.size())},
+                                 {"scanned", static_cast<int64_t>(scanned)}});
+    if (hits.size() > limit) out.set("truncated", true);
+    if (scan_limited) {
+        out.set("note", strf("stopped after scanning %zu files; narrow path or the pattern", kMaxGlobScan));
+    } else if (hits.empty()) {
+        out.set("note", "no file matches '" + pat + "' under " + *p +
+                            "; a pattern without '/' matches names at any depth, one with '/' matches paths below the "
+                            "search directory (use ** for any number of directories)");
+    }
+    return out;
+}
+
 json::Value shell_exec(const DeviceShell& sh, const Workspace& ws, const ShellExecOptions& opt) {
     if (trim(opt.command).empty()) return error("command must not be empty");
     std::string cmd = opt.command;
@@ -372,6 +452,130 @@ json::Value shell_exec(const DeviceShell& sh, const Workspace& ws, const ShellEx
     if (r.spawn_failed) out.set("error", r.describe());
     out.set("output", truncate_middle(clean, opt.max_output));
     if (clean.size() > opt.max_output || r.truncated) out.set("output_truncated", true);
+    return out;
+}
+
+namespace {
+
+constexpr const char* kGitMissing = "git was not found on PATH (Termux: pkg install git)";
+
+proc::Result run_git(const Workspace& ws, const std::vector<std::string>& args, const std::atomic<bool>* cancel,
+                     size_t max_output) {
+    std::vector<std::string> argv = {"git", "--no-optional-locks", "-c", "core.quotepath=false", "-C", ws.root()};
+    argv.insert(argv.end(), args.begin(), args.end());
+    proc::Options o;
+    o.timeout_ms = 30000;
+    o.cancel = cancel;
+    o.max_output = max_output;
+    o.merge_stderr = false;
+    return proc::run(argv, o);
+}
+
+json::Value git_failure(const proc::Result& r) {
+    if (r.spawn_failed || r.timed_out || r.cancelled) return error("git " + r.describe());
+    const std::string_view text = trim(r.err.empty() ? std::string_view(r.out) : std::string_view(r.err));
+    const size_t eol = text.find('\n');
+    return error("git failed (" + r.describe() + "): " + std::string(utf8_prefix(text.substr(0, eol), 300)));
+}
+
+bool valid_revision(std::string_view rev) {
+    constexpr std::string_view kPunct = "_./~^@{}:+,-";
+    if (rev.empty() || rev.front() == '-') return false;
+    for (char c : rev) {
+        if (!std::isalnum(static_cast<unsigned char>(c)) && kPunct.find(c) == std::string_view::npos) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+json::Value parse_git_status(std::string_view text) {
+    json::Value files = json::Value::array();
+    std::string branch, upstream;
+    int64_t ahead = 0, behind = 0, staged = 0, unstaged = 0, untracked = 0, conflicted = 0, total = 0;
+    for (std::string_view line : split_lines(text)) {
+        if (line.rfind("## ", 0) == 0) {
+            std::string_view b = line.substr(3);
+            // "main...origin/main [ahead 1, behind 2]", "main", "No commits yet on main", "HEAD (no branch)"
+            if (b.rfind("No commits yet on ", 0) == 0) {
+                branch = std::string(b.substr(18));
+                continue;
+            }
+            std::string_view track;
+            const size_t open = b.rfind(" [");
+            if (open != std::string_view::npos && b.back() == ']') {
+                track = b.substr(open + 2, b.size() - open - 3);
+                b = b.substr(0, open);
+            }
+            const size_t dots = b.find("...");
+            branch = std::string(b.substr(0, dots));
+            if (dots != std::string_view::npos) upstream = std::string(b.substr(dots + 3));
+            for (std::string_view part : split(track, ',', true)) {
+                part = trim(part);
+                if (part.rfind("ahead ", 0) == 0) ahead = parse_int(part.substr(6)).value_or(0);
+                if (part.rfind("behind ", 0) == 0) behind = parse_int(part.substr(7)).value_or(0);
+            }
+            continue;
+        }
+        if (line.size() < 4) continue;
+        const char x = line[0];
+        const char y = line[1];
+        ++total;
+        if (x == '?' && y == '?') {
+            ++untracked;
+        } else if (x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D')) {
+            ++conflicted;
+        } else {
+            staged += x != ' ' ? 1 : 0;
+            unstaged += y != ' ' ? 1 : 0;
+        }
+        if (files.size() < kGitStatusFiles) files.push_back(sanitize_utf8(line));
+    }
+    json::Value out = json::obj({{"branch", branch},
+                                 {"clean", total == 0},
+                                 {"staged", staged},
+                                 {"unstaged", unstaged},
+                                 {"untracked", untracked},
+                                 {"conflicted", conflicted},
+                                 {"files", std::move(files)}});
+    if (!upstream.empty()) {
+        out.set("upstream", upstream);
+        out.set("ahead", ahead);
+        out.set("behind", behind);
+    }
+    if (total > static_cast<int64_t>(kGitStatusFiles)) out.set("truncated", true);
+    return out;
+}
+
+json::Value git_status(const Workspace& ws, const std::atomic<bool>* cancel) {
+    if (which("git").empty()) return error(kGitMissing);
+    const proc::Result r = run_git(ws, {"status", "--porcelain=v1", "--branch"}, cancel, 4u << 20);
+    if (!r.ok()) return git_failure(r);
+    return parse_git_status(r.out);
+}
+
+json::Value git_diff(const Workspace& ws, const GitDiffOptions& opt) {
+    if (which("git").empty()) return error(kGitMissing);
+    std::vector<std::string> args = {"diff", "--no-ext-diff", "--no-textconv", "--no-color"};
+    if (opt.staged) args.emplace_back("--cached");
+    if (opt.stat) args.emplace_back("--stat");
+    if (!opt.revision.empty()) {
+        if (!valid_revision(opt.revision)) {
+            return error("revision may only use letters, digits and _./~^@{}:+,- (and must not start with '-'): " +
+                         opt.revision);
+        }
+        args.push_back(opt.revision);
+    }
+    if (!opt.path.empty()) {
+        std::string err;
+        if (!ws.resolve(opt.path, false, &err)) return error(err);
+        args.emplace_back("--");
+        args.push_back(opt.path);
+    }
+    const proc::Result r = run_git(ws, args, opt.cancel, kGitDiffBytes);
+    if (!r.ok()) return git_failure(r);
+    json::Value out = json::obj({{"diff", sanitize_utf8(r.out)}, {"empty", trim(r.out).empty()}});
+    if (r.truncated) out.set("truncated", true);
     return out;
 }
 

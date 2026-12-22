@@ -30,7 +30,7 @@ Every change should build without warnings on both the host and the Android pres
 ## Code style
 
 - C++20, four-space indentation, lines up to about 120 columns, `snake_case` for functions and variables, `PascalCase` for types.
-- Put pure parsing and analysis in functions that take strings and return values or JSON, and cover them in `tests/test_parsers.cpp` with real captured output.
+- Put pure parsing and analysis in functions that take strings and return values or JSON, and cover them in `tests/test_parsers.cpp` with real captured output. Sessions, project instructions, the glob, git and todo tools, history operations and agent-loop behavior against a scripted model server belong in `tests/test_omp_features.cpp`.
 - Comments explain why, not what. Keep headers short and focused.
 - Errors that reach the model or the user should say what failed and what to do about it.
 

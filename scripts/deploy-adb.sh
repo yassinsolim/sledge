@@ -112,7 +112,7 @@ echo "device: $model (API $sdk, $abi)"
 "${ADB[@]}" shell "$DEST/sledge" version
 
 if [ "$TESTS" = 1 ]; then
-  tests=(test_json test_parsers test_net)
+  tests=(test_json test_parsers test_net test_omp_features)
   for t in "${tests[@]}"; do
     if [ ! -x "$BUILD_DIR/$t" ]; then
       echo "error: $BUILD_DIR/$t not found; rebuild without --no-tests" >&2
@@ -125,7 +125,7 @@ if [ "$TESTS" = 1 ]; then
     "${ADB[@]}" push "$BUILD_DIR/$t" "$remote_tests/$t" >/dev/null
   done
   echo "running unit tests on the device..."
-  "${ADB[@]}" shell "cd $remote_tests && chmod 755 test_* && ./test_json && ./test_parsers && ./test_net"
+  "${ADB[@]}" shell "cd $remote_tests && chmod 755 test_* && ./test_json && ./test_parsers && ./test_net && ./test_omp_features"
 fi
 
 if [ "$SDCARD" = 1 ]; then

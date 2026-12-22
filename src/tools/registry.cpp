@@ -25,6 +25,10 @@ json::Value enum_prop(std::initializer_list<const char*> values, const char* des
     return json::obj({{"type", "string"}, {"enum", std::move(e)}, {"description", description}});
 }
 
+json::Value array_prop(const char* item_type, const char* description) {
+    return json::obj({{"type", "array"}, {"items", json::obj({{"type", item_type}})}, {"description", description}});
+}
+
 json::Value schema(json::Value properties, std::initializer_list<const char*> required = {}) {
     json::Value req = json::Value::array();
     for (const char* r : required) req.push_back(r);
@@ -90,6 +94,13 @@ json::Value coerce_arguments(const json::Value& schema_value, const json::Value&
             v = json::Value(v.as_double() != 0.0);
         } else if (type == "string" && (v.is_number() || v.is_bool())) {
             v = json::Value(v.dump());
+        } else if (type == "string" && (v.is_array() || v.is_object())) {
+            v = json::Value(v.dump(2));  // JSON file content sent as a JSON value instead of as text
+        } else if (type == "array" && v.is_string()) {
+            json::ParseOptions lenient;
+            lenient.allow_trailing_commas = true;
+            auto parsed = json::parse(trim(v.as_string()), nullptr, lenient);
+            if (parsed && parsed->is_array()) v = std::move(*parsed);
         }
     }
     for (const json::Value& r : schema_value.get("required").as_array()) {
@@ -288,13 +299,14 @@ ToolRegistry build_default_registry() {
              {}});
 
     reg.add({"read_file",
-             "Read a text file with line numbers. Pages with start_line/max_lines; follow next_start_line for more.",
+             "Read a text file with line numbers. offset is the first line (1-based; negative counts from the end, "
+             "-50 reads the last 50 lines) and limit the number of lines; pass next_offset from the result to continue.",
              schema(json::obj({{"path", prop("string", "File path (relative to the workspace or absolute)")},
-                               {"start_line", prop("integer", "First line, 1-based (default 1)")},
-                               {"max_lines", prop("integer", "Max lines (default 400)")}}),
+                               {"offset", prop("integer", "First line, 1-based (default 1)")},
+                               {"limit", prop("integer", "Max lines (default 400)")}}),
                     {"path"}),
              [](const json::Value& a, ToolEnv& env) {
-                 return env.workspace.read_file(str(a, "path"), integer(a, "start_line", 1), integer(a, "max_lines", 400));
+                 return env.workspace.read_file(str(a, "path"), integer(a, "offset", 1), integer(a, "limit", 400));
              },
              [](const json::Value& r) {
                  return error_or(r, strf("%s lines %lld-%lld of %lld", r.get("path").as_string().c_str(),
@@ -350,6 +362,23 @@ ToolRegistry build_default_registry() {
              [](const json::Value& r) { return error_or(r, strf("%zu entries", r.get("entries").size())); },
              {}});
 
+    reg.add({"glob_files",
+             "Find files by glob pattern, newest first. A pattern without '/' (*.cpp) matches file names at any depth; "
+             "one with '/' (src/**/*.glsl) matches paths below path, where ** is any number of directories; {a,b} "
+             "alternatives work (*.{cpp,h}). Skips .git, build*, node_modules and similar.",
+             schema(json::obj({{"pattern", prop("string", "Glob, e.g. *.cpp or src/**/*.glsl")},
+                               {"path", prop("string", "Directory to search (default workspace root)")},
+                               {"max_results", prop("integer", "Limit (default 200)")}}),
+                    {"pattern"}),
+             [](const json::Value& a, ToolEnv& env) {
+                 return env.workspace.glob_files(str(a, "pattern"), str(a, "path", "."), integer(a, "max_results", 200));
+             },
+             [](const json::Value& r) {
+                 return error_or(r, strf("%lld file(s)%s", static_cast<long long>(r.get("total_matches").as_int()),
+                                         r.get("truncated").as_bool() ? " (list truncated)" : ""));
+             },
+             {}});
+
     reg.add({"grep_files",
              "Search file contents with a regex (ECMAScript syntax). Returns file:line: text matches.",
              schema(json::obj({{"pattern", prop("string", "Regular expression")},
@@ -365,6 +394,76 @@ ToolRegistry build_default_registry() {
              [](const json::Value& r) {
                  return error_or(r, strf("%zu match(es) in %lld files scanned", r.get("matches").size(),
                                          static_cast<long long>(r.get("files_scanned").as_int())));
+             },
+             {}});
+
+    reg.add({"git_status",
+             "Repository state of the workspace (read-only): branch, ahead/behind and the changed files as `XY path` "
+             "lines (X = staged change, Y = unstaged change, ?? = untracked).",
+             schema(json::Value::object()),
+             [](const json::Value&, ToolEnv& env) { return git_status(env.workspace, env.cancel); },
+             [](const json::Value& r) {
+                 if (r.contains("error")) return "error: " + r.get("error").as_string();
+                 if (r.get("clean").as_bool()) return r.get("branch").as_string() + ": clean";
+                 return strf("%s: %lld staged, %lld unstaged, %lld untracked", r.get("branch").as_string().c_str(),
+                             static_cast<long long>(r.get("staged").as_int()),
+                             static_cast<long long>(r.get("unstaged").as_int()),
+                             static_cast<long long>(r.get("untracked").as_int()));
+             },
+             {}});
+
+    reg.add({"git_diff",
+             "Show changes as a unified diff (read-only): the working tree against the index by default, staged=true "
+             "for the index against HEAD, revision for a commit or range (HEAD~1, main..HEAD). path limits it to a "
+             "file or directory; stat=true prints only the per-file summary.",
+             schema(json::obj({{"path", prop("string", "File or directory to limit the diff to")},
+                               {"staged", prop("boolean", "Diff the index against HEAD (default false)")},
+                               {"revision", prop("string", "Commit or range, e.g. HEAD~1 or main..HEAD")},
+                               {"stat", prop("boolean", "Only the per-file change summary (default false)")}})),
+             [](const json::Value& a, ToolEnv& env) {
+                 GitDiffOptions o;
+                 o.path = str(a, "path");
+                 o.revision = str(a, "revision");
+                 o.staged = boolean(a, "staged", false);
+                 o.stat = boolean(a, "stat", false);
+                 o.cancel = env.cancel;
+                 return git_diff(env.workspace, o);
+             },
+             [](const json::Value& r) {
+                 if (r.contains("error")) return "error: " + r.get("error").as_string();
+                 if (r.get("empty").as_bool()) return std::string("no changes");
+                 return strf("%zu bytes of diff%s", r.get("diff").as_string().size(),
+                             r.get("truncated").as_bool() ? " (truncated)" : "");
+             },
+             {}});
+
+    reg.add({"todo_list",
+             "Checklist for multi-step work; the user sees it live. init sets the plan (items, in order), start marks a "
+             "task in progress, done marks it finished, add appends a task you discovered, view shows the list. Tasks "
+             "are named by id.",
+             schema(json::obj({{"action", enum_prop({"init", "add", "start", "done", "view"}, "What to do")},
+                               {"items", array_prop("string", "Tasks for init, in order")},
+                               {"text", prop("string", "New task for add, or the task's name for start/done")},
+                               {"id", prop("integer", "Task number for start/done")}}),
+                    {"action"}),
+             [](const json::Value& a, ToolEnv& env) {
+                 if (!env.todos) {
+                     return json::obj({{"error", "todo_list keeps its list inside an agent conversation (chat, ask or "
+                                                 "the dashboard)"}});
+                 }
+                 return env.todos->apply(a);
+             },
+             [](const json::Value& r) {
+                 if (r.contains("error")) return "error: " + r.get("error").as_string();
+                 std::string s = strf("%lld/%lld done", static_cast<long long>(r.get("done").as_int()),
+                                      static_cast<long long>(r.get("total").as_int()));
+                 for (const json::Value& it : r.get("items").as_array()) {
+                     if (it.get("status").as_string() == "in_progress") {
+                         s += ", working on: " + it.get("text").as_string();
+                         break;
+                     }
+                 }
+                 return s;
              },
              {}});
 

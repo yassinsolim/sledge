@@ -38,12 +38,31 @@ public:
     json::Value list_files(std::string_view path, bool recursive, int64_t max_entries) const;
     json::Value grep_files(std::string_view pattern, std::string_view path, std::string_view glob, bool ignore_case,
                            int64_t max_results) const;
+    // Regular files under `path` that match a glob, newest first. A pattern without '/' (`*.cpp`) matches file
+    // names at any depth; one with '/' (`src/**/*.glsl`) matches paths relative to `path`, where `**` stands for
+    // any number of directories. `{a,b}` alternatives work. Skips .git, build*, node_modules and similar.
+    json::Value glob_files(std::string_view pattern, std::string_view path, int64_t max_results) const;
 
 private:
     std::string root_;
     bool unrestricted_;
     std::vector<std::string> private_files_;  // absolute, symlinks resolved where they exist
 };
+
+// Read-only git queries in the workspace root, so the model can look at the repository without a shell
+// command that needs approval. They fail with an error message when git is missing or this is not a repository.
+json::Value git_status(const Workspace& ws, const std::atomic<bool>* cancel);
+// Parses `git status --porcelain=v1 --branch`: branch, upstream, ahead/behind, counts and "XY path" lines.
+json::Value parse_git_status(std::string_view porcelain);
+
+struct GitDiffOptions {
+    std::string path;      // limit the diff to this file or directory
+    std::string revision;  // e.g. HEAD~1 or main..HEAD; empty: the working tree against the index
+    bool staged = false;   // the index against HEAD
+    bool stat = false;     // only the per-file change summary
+    const std::atomic<bool>* cancel = nullptr;
+};
+json::Value git_diff(const Workspace& ws, const GitDiffOptions& options);
 
 struct ShellExecOptions {
     std::string command;

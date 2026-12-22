@@ -44,6 +44,16 @@ std::string shell_quote(std::string_view s);
 // Shell-style glob for file names: '*', '?', '[abc]'.
 bool glob_match(std::string_view pattern, std::string_view name);
 
+// Glob over '/'-separated paths: every segment is matched with glob_match, and a "**" segment matches
+// any number of directories (a trailing "**" needs at least one more segment).
+bool glob_match_path(std::string_view pattern, std::string_view path);
+// "src/*.{cpp,h}" -> "src/*.cpp", "src/*.h". Braces without a comma stay literal; at most `limit` results.
+std::vector<std::string> expand_braces(std::string_view pattern, size_t limit = 64);
+
+// Decodes &amp; &lt; &gt; &quot; &apos; and numeric references such as &#39; or &#x27;.
+// Anything else is kept as written.
+std::string xml_unescape(std::string_view s);
+
 // ---- filesystem --------------------------------------------------------------
 std::optional<std::string> read_text_file(const std::string& path, size_t max_bytes = 64u << 20);
 bool write_file_atomic(const std::string& path, std::string_view data, std::string* error = nullptr,
@@ -71,6 +81,8 @@ int64_t monotonic_ns();
 int64_t wall_ms();
 std::string iso8601_utc(int64_t wall_ms_value);
 std::string timestamp_for_filename();
+// Local time through strftime, e.g. local_time_string(ms, "%Y-%m-%d %H:%M").
+std::string local_time_string(int64_t wall_ms_value, const char* format) __attribute__((format(strftime, 2, 0)));
 void sleep_ms(int64_t ms);
 
 }  // namespace sledge

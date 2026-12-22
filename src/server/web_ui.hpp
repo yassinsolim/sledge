@@ -19,6 +19,7 @@ struct WebOptions {
     bool require_token = true;
     bool open_browser = false;  // launch a browser on the device
     int display = -1;           // Android display id for the browser (dual-screen devices)
+    std::string sessions_dir;   // where conversations are saved and resumed from; empty: not saved
 };
 
 // Blocks until `stop` becomes true. Returns a process exit code.

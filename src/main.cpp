@@ -1,4 +1,5 @@
 // sledge: on-device Android native development and game optimization agent.
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -16,6 +17,7 @@
 #include "agent/agent_loop.hpp"
 #include "agent/config.hpp"
 #include "agent/prompts.hpp"
+#include "agent/session.hpp"
 #include "core/device_shell.hpp"
 #include "core/json.hpp"
 #include "core/term.hpp"
@@ -28,6 +30,7 @@
 #include "tools/perfetto_capture.hpp"
 #include "tools/registry.hpp"
 #include "tools/thermal_watch.hpp"
+#include "tools/todo.hpp"
 #include "tools/workspace.hpp"
 
 using namespace sledge;
@@ -100,11 +103,12 @@ struct Cli {
     }
 };
 
-const std::set<std::string> kBoolFlags = {"json",  "reset",    "errors-only", "yes",          "no-color",
-                                          "no-token", "open",  "no-gpu-api",  "print-config", "help",
-                                          "version", "force",  "unrestricted"};
-const std::set<std::string> kGlobalOptions = {"config",    "profile",  "privilege", "provider", "api-url",
-                                              "model",     "workspace", "approval", "tool-mode", "adb-serial"};
+const std::set<std::string> kBoolFlags = {"json",       "reset",        "errors-only", "yes",         "no-color",
+                                          "no-token",   "open",         "no-gpu-api",  "print-config", "help",
+                                          "version",    "force",        "unrestricted", "continue",   "no-session"};
+const std::set<std::string> kGlobalOptions = {"config",    "profile",   "privilege", "provider",         "api-url",
+                                              "model",     "workspace", "approval",  "tool-mode",        "adb-serial",
+                                              "reasoning-effort"};
 const std::set<std::string> kGlobalFlags = {"yes", "no-color", "help", "unrestricted"};
 
 const std::map<std::string, std::pair<std::set<std::string>, std::set<std::string>>> kCommandOptions = {
@@ -113,9 +117,10 @@ const std::map<std::string, std::pair<std::set<std::string>, std::set<std::strin
     {"thermals", {{"duration", "interval-ms"}, {"json"}}},
     {"trace", {{"duration", "out", "buffer-mb", "pkg"}, {"json", "print-config"}}},
     {"logcat", {{"pkg", "tag", "priority", "lines"}, {"json", "errors-only"}}},
-    {"ask", {{}, {"json"}}},
-    {"chat", {{}, {}}},
-    {"serve", {{"host", "port", "token", "display"}, {"no-token", "open"}}},
+    {"ask", {{}, {"json", "no-session"}}},
+    {"chat", {{"session"}, {"continue", "no-session"}}},
+    {"serve", {{"host", "port", "token", "display"}, {"no-token", "open", "no-session"}}},
+    {"sessions", {{}, {"json"}}},
     {"tools", {{}, {"json"}}},
     {"tool", {{}, {}}},
     {"config", {{}, {"force"}}},
@@ -214,9 +219,11 @@ Device tools
                                              filtered logcat with crash/ANR/Vulkan/GLES extraction
 
 Agent
-  ask "<prompt>" [--json]                    one-shot agent run with all tools ("-" reads stdin)
-  chat                                       interactive agent (/help inside for commands)
-  serve [--host 127.0.0.1] [--port 8787] [--open] [--display N] [--no-token]
+  ask "<prompt>" [--json] [--no-session]     one-shot agent run with all tools ("-" reads stdin)
+  chat [--continue | --session ID] [--no-session]
+                                             interactive agent (/help inside for commands)
+  sessions [--json]                          saved conversations: id, time, model, turns, first prompt
+  serve [--host 127.0.0.1] [--port 8787] [--open] [--display N] [--no-token] [--no-session]
                                              dashboard + chat in the browser (dual-screen friendly)
 
 Other
@@ -231,6 +238,7 @@ Global options
   --provider local|openai|anthropic|openrouter|gemini|custom   (SLEDGE_PROVIDER)
   --api-url URL  --model NAME                model endpoint (SLEDGE_API_URL, SLEDGE_MODEL; key: SLEDGE_API_KEY)
   --tool-mode auto|native|xml                tool calling format (SLEDGE_TOOL_MODE)
+  --reasoning-effort low|medium|high|xhigh   how hard the model thinks (SLEDGE_REASONING_EFFORT)
   --workspace DIR                            files the agent may edit (default: current directory)
   --unrestricted                             allow file writes outside the workspace
   --approval ask|auto|deny  -y/--yes         approval for shell commands and file writes
@@ -263,7 +271,12 @@ std::optional<std::string> read_line_fd(int fd, bool* interrupted) {
 
 class TerminalObserver : public agent::AgentObserver {
 public:
-    explicit TerminalObserver(bool show_tools = true) : show_tools_(show_tools) {}
+    explicit TerminalObserver(bool show_tools = true, bool show_thinking = true)
+        : show_tools_(show_tools), show_thinking_(show_thinking) {}
+
+    // The model's thinking is shown dimmed under a "thinking" heading, or folded into a single line.
+    void set_show_thinking(bool on) { show_thinking_ = on; }
+    bool show_thinking() const { return show_thinking_; }
 
     void on_content(std::string_view text) override {
         end_reasoning();
@@ -272,11 +285,16 @@ public:
         if (!text.empty()) at_line_start_ = text.back() == '\n';
     }
     void on_reasoning(std::string_view text) override {
+        for (const char c : text) reasoning_chars_ += (static_cast<unsigned char>(c) & 0xC0) != 0x80 ? 1 : 0;
         if (!in_reasoning_) {
-            finish_line();
-            std::fputs(term::code_dim(), stderr);
             in_reasoning_ = true;
+            if (show_thinking_) {
+                finish_line();
+                std::fputs(term::code_dim(), stderr);
+                std::fputs("thinking\n", stderr);
+            }
         }
+        if (!show_thinking_) return;
         std::fwrite(text.data(), 1, text.size(), stderr);
         std::fflush(stderr);
     }
@@ -297,6 +315,7 @@ public:
         const std::string head = strf("  %s %s (%.1fs) ", r.ok ? "ok" : "!!", call.name.c_str(),
                                       static_cast<double>(r.elapsed_ms) / 1000.0);
         eprint((r.ok ? term::green(head) : term::red(head)) + term::dim(r.summary) + "\n");
+        if (r.ok && call.name == "todo_list") eprint(tools::format_todos(r.data));
     }
     bool approve(const agent::ToolCall&, const std::string& action) override {
         if (always_) return true;
@@ -334,16 +353,23 @@ public:
 
 private:
     void end_reasoning() {
-        if (in_reasoning_) {
+        if (!in_reasoning_) return;
+        in_reasoning_ = false;
+        if (show_thinking_) {
             std::fputs(term::code_reset(), stderr);
             std::fputs("\n", stderr);
-            std::fflush(stderr);
-            in_reasoning_ = false;
+        } else {
+            finish_line();
+            eprint(term::dim(strf("  thinking... (%zu chars hidden; /thinking on shows it)", reasoning_chars_)) + "\n");
         }
+        std::fflush(stderr);
+        reasoning_chars_ = 0;
     }
 
     bool show_tools_;
+    bool show_thinking_;
     bool in_reasoning_ = false;
+    size_t reasoning_chars_ = 0;
     bool at_line_start_ = true;
     bool always_ = false;
 };
@@ -363,6 +389,7 @@ struct Env {
     DeviceShell shell;
     tools::Workspace workspace;
     tools::ToolRegistry registry;
+    std::string sessions_dir;  // where conversations are saved; empty when saving is off
 };
 
 int cmd_probe(const Cli& cli, Env& env) {
@@ -475,6 +502,7 @@ int cmd_ask(const Cli& cli, Env& env) {
         return 2;
     }
     agent::Agent ag(env.cfg, env.registry, env.shell, env.workspace);
+    ag.enable_sessions(env.sessions_dir);
     if (cli.has("json")) {
         StatusObserver status;  // tool progress on stderr, JSON alone on stdout
         agent::RunResult r = ag.run(prompt, status, &g_interrupted);
@@ -484,10 +512,11 @@ int cmd_ask(const Cli& cli, Env& env) {
                                      {"cancelled", r.cancelled},
                                      {"max_turns_reached", r.hit_max_turns}});
         if (!r.error.empty()) out.set("error", r.error);
+        if (!ag.session_id().empty()) out.set("session", ag.session_id());
         print(out.dump(2) + "\n");
         return !r.error.empty() ? 1 : r.cancelled ? 130 : 0;
     }
-    TerminalObserver obs;
+    TerminalObserver obs(true, env.cfg.show_reasoning);
     agent::RunResult r = ag.run(prompt, obs, &g_interrupted);
     obs.finish_line();
     if (!r.error.empty()) {
@@ -507,15 +536,178 @@ void print_tool_list(const tools::ToolRegistry& reg) {
     }
 }
 
-bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, bool* quit) {
+// One line, cut at `max_bytes`.
+std::string preview(std::string_view text, size_t max_bytes) {
+    std::string out;
+    for (const char c : trim(text)) out.push_back(c == '\n' || c == '\r' || c == '\t' ? ' ' : c);
+    if (out.size() > max_bytes) out = std::string(utf8_prefix(out, max_bytes)) + "...";
+    return out;
+}
+
+// 1234567 -> "1,234,567"
+std::string grouped(size_t n) {
+    const std::string digits = std::to_string(n);
+    std::string out;
+    for (size_t i = 0; i < digits.size(); ++i) {
+        if (i > 0 && (digits.size() - i) % 3 == 0) out.push_back(',');
+        out.push_back(digits[i]);
+    }
+    return out;
+}
+
+// "[#######-------------]", colored by how full the context is.
+std::string context_bar(double fraction, int width) {
+    const int filled = static_cast<int>(std::clamp(fraction, 0.0, 1.0) * width + 0.5);
+    const std::string bar = "[" + std::string(static_cast<size_t>(filled), '#') +
+                            std::string(static_cast<size_t>(width - filled), '-') + "]";
+    return fraction >= 0.85 ? term::red(bar) : fraction >= 0.6 ? term::yellow(bar) : term::green(bar);
+}
+
+// A path typed into the chat: ~ is the home directory, relative paths are relative to the current directory.
+std::string user_path(const std::string& p) {
+    return p == "~" || p.rfind("~/", 0) == 0 ? home_dir() + p.substr(1) : p;
+}
+
+// "AGENTS.md, ~/.sledge/AGENTS.md" for the files that went into the system prompt.
+std::string context_files_text(const agent::ProjectContext& ctx) {
+    std::string out;
+    for (const agent::ContextFile& f : ctx.files) out += (out.empty() ? "" : ", ") + f.label + (f.truncated ? " (cut)" : "");
+    return out;
+}
+
+void print_status(const agent::Agent& ag, const TerminalObserver& obs) {
+    const agent::AgentStats st = ag.stats();
+    const LlmSettings& llm = ag.config().llm;
+    const double fraction = st.budget_chars ? static_cast<double>(st.context_chars) / static_cast<double>(st.budget_chars) : 0.0;
+    const auto row = [](const char* name, const std::string& value) {
+        print(term::bold(strf("%-10s", name)) + " " + value + "\n");
+    };
+    row("model", strf("%s %s", llm.provider.c_str(), llm.model.empty() ? "(server default)" : llm.model.c_str()) +
+                     term::dim("  tools: " + llm.tool_mode));
+    row("reasoning", llm.reasoning_effort.empty() ? std::string("(model default)")
+                                                  : llm.reasoning_effort + (llm.anthropic() ? " (ignored by anthropic)" : ""));
+    row("thinking", obs.show_thinking() ? "shown" : "hidden");
+    std::string session = "not saved (--no-session or save_sessions: false)";
+    if (ag.sessions_enabled()) {
+        session = ag.session_path().empty() ? ag.session_id() + " (saved with the first message)"
+                                            : ag.session_id() + term::dim("  " + ag.session_path());
+    }
+    row("session", session);
+    row("context", context_bar(fraction, 20) + strf(" %.0f%%  %s / %s chars, %zu messages", fraction * 100.0,
+                                                    grouped(st.context_chars).c_str(), grouped(st.budget_chars).c_str(),
+                                                    st.messages));
+    row("turns", strf("%d prompt(s), %d tool call(s)", st.turns, st.tool_calls));
+    if (st.last_prompt_tokens >= 0) {
+        row("last reply", strf("%lld prompt tokens, %lld completion tokens", static_cast<long long>(st.last_prompt_tokens),
+                               static_cast<long long>(std::max<int64_t>(0, st.last_completion_tokens))));
+    }
+    if (!ag.todos().empty()) row("todo", strf("%zu/%zu done", ag.todos().done(), ag.todos().total()));
+    const std::string files = context_files_text(ag.project_context());
+    if (!files.empty()) row("context md", files);
+    row("approval", ag.config().approval);
+}
+
+void print_resumed(const agent::Agent& ag) {
+    const agent::AgentStats st = ag.stats();
+    print(term::bold("resumed ") + (ag.session_id().empty() ? std::string("session") : ag.session_id()) +
+          strf(": %d prompt(s), %zu message(s), %d tool call(s)\n", st.turns, st.messages, st.tool_calls));
+    for (size_t i = ag.history().size(); i-- > 0;) {
+        if (ag.history()[i].role != agent::Role::User) continue;
+        print(term::dim("last prompt: " + preview(ag.history()[i].content, 100)) + "\n");
+        break;
+    }
+}
+
+bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, TerminalObserver& obs, bool* quit) {
     const auto words = split_ws(line);
     const std::string cmd = words.empty() ? std::string() : to_lower(words[0]);
     auto arg = [&](size_t i) { return i < words.size() ? std::string(words[i]) : std::string(); };
+    // Everything after the command word (a path may contain spaces).
+    const size_t rest_at = line.find_first_of(" \t");
+    const std::string rest = rest_at == std::string::npos ? std::string() : std::string(trim(line.substr(rest_at)));
+    const std::string sessions_dir = agent::default_sessions_dir();
     if (cmd == "/quit" || cmd == "/exit" || cmd == "/q") {
         *quit = true;
     } else if (cmd == "/clear") {
         ag.clear();
-        print(term::dim("conversation cleared") + "\n");
+        print(term::dim("conversation cleared (the previous one stays in /sessions)") + "\n");
+    } else if (cmd == "/sessions") {
+        print(agent::format_session_list(agent::list_sessions(sessions_dir), ag.session_id()));
+        print(term::dim("/resume <id> continues one; a unique start of the id is enough") + "\n");
+    } else if (cmd == "/resume") {
+        std::string err;
+        if (rest.empty()) {
+            print("usage: /resume <id>   (/sessions lists them)\n");
+        } else if (auto path = agent::find_session(sessions_dir, rest, &err); path && ag.resume(*path, &err)) {
+            print_resumed(ag);
+        } else {
+            print(term::red(err) + "\n");
+        }
+    } else if (cmd == "/save") {
+        std::string err;
+        if (rest.empty()) {
+            print("usage: /save <path>   (writes the conversation as JSONL; /resume <path> loads it)\n");
+        } else if (ag.save_transcript(user_path(rest), &err)) {
+            print(term::dim("saved to " + user_path(rest)) + "\n");
+        } else {
+            print(term::red(err) + "\n");
+        }
+    } else if (cmd == "/export") {
+        std::string err;
+        if (rest.empty()) {
+            print("usage: /export <path.md>\n");
+        } else if (write_file_atomic(user_path(rest), ag.export_markdown(), &err, 0644)) {
+            print(term::dim("exported to " + user_path(rest)) + "\n");
+        } else {
+            print(term::red(err) + "\n");
+        }
+    } else if (cmd == "/compact") {
+        const agent::CompactionStats st = ag.compact_now();
+        if (!st.changed()) {
+            print(term::dim(strf("nothing to compact: %s chars in %zu messages", grouped(st.chars_before).c_str(),
+                                 st.messages_before)) +
+                  "\n");
+        } else {
+            print(strf("compacted: %s -> %s chars, %zu -> %zu messages", grouped(st.chars_before).c_str(),
+                       grouped(st.chars_after).c_str(), st.messages_before, st.messages_after) +
+                  term::dim(strf("  (%zu tool output(s) trimmed, %zu exchange(s) dropped)", st.tool_outputs_trimmed,
+                                 st.exchanges_dropped)) +
+                  "\n");
+        }
+    } else if (cmd == "/undo") {
+        const agent::UndoResult r = ag.undo();
+        if (!r.undone) {
+            print(term::dim("nothing to undo") + "\n");
+        } else {
+            print("undid: " + preview(r.prompt, 80) + term::dim(strf("  (%zu message(s) removed)", r.messages)) + "\n");
+        }
+    } else if (cmd == "/thinking") {
+        const std::string mode = to_lower(arg(1));
+        if (mode == "on" || mode == "off") {
+            obs.set_show_thinking(mode == "on");
+        } else if (mode.empty()) {
+            obs.set_show_thinking(!obs.show_thinking());
+        } else {
+            print("usage: /thinking [on|off]\n");
+        }
+        print(std::string("thinking: ") + (obs.show_thinking() ? "shown" : "hidden (a one-line summary stays)") + "\n");
+    } else if (cmd == "/reasoning") {
+        std::string level = to_lower(arg(1));
+        LlmSettings llm = ag.config().llm;
+        if (!level.empty()) {
+            if (level == "off" || level == "default" || level == "none") level.clear();
+            if (normalize_reasoning_effort(level)) {
+                llm.reasoning_effort = level;
+                ag.set_llm(llm);
+            } else {
+                print(term::red("use /reasoning low|medium|high|xhigh (off returns to the model's default)") + "\n");
+            }
+        }
+        const std::string& now = ag.config().llm.reasoning_effort;
+        print("reasoning effort: " + (now.empty() ? std::string("(model default)") : now) +
+              (ag.config().llm.anthropic() ? term::dim("  (the anthropic provider ignores it)") : std::string()) + "\n");
+    } else if (cmd == "/status") {
+        print_status(ag, obs);
     } else if (cmd == "/probe") {
         print(tools::format_probe(tools::probe_device(env.shell, tools::ProbeOptions{true})));
     } else if (cmd == "/fps") {
@@ -554,8 +746,9 @@ bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, bool
         const LlmSettings& llm = ag.config().llm;
         std::string profiles;
         for (const json::Member& m : ag.config().profiles.as_object()) profiles += " " + m.key;
-        print(strf("provider %s, model %s, %s (tools: %s)\n", llm.provider.c_str(),
-                   llm.model.empty() ? "(server default)" : llm.model.c_str(), llm.api_url.c_str(), llm.tool_mode.c_str()));
+        print(strf("provider %s, model %s, %s (tools: %s, reasoning: %s)\n", llm.provider.c_str(),
+                   llm.model.empty() ? "(server default)" : llm.model.c_str(), llm.api_url.c_str(), llm.tool_mode.c_str(),
+                   llm.reasoning_effort.empty() ? "model default" : llm.reasoning_effort.c_str()));
         if (!profiles.empty()) print(term::dim("profiles:" + profiles + "  (/model NAME switches)") + "\n");
     } else if (cmd == "/approve" || cmd == "/approval") {
         const std::string mode = to_lower(arg(1));
@@ -564,14 +757,23 @@ bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, bool
     } else if (cmd == "/tools") {
         print_tool_list(env.registry);
     } else if (cmd == "/help" || cmd == "/?") {
-        print("/probe                 device inventory\n"
+        print("/status                model, session, context use, turns and tool calls\n"
+              "/sessions              list saved conversations\n"
+              "/resume <id>           continue a saved conversation (unique id prefix or file path)\n"
+              "/save <path>           write the conversation as JSONL\n"
+              "/export <path.md>      write a Markdown transcript\n"
+              "/compact               shrink the context now (trims old tool output, drops old exchanges)\n"
+              "/undo                  remove the last prompt and everything after it\n"
+              "/thinking [on|off]     show or fold the model's reasoning\n"
+              "/reasoning [level]     low|medium|high|xhigh (off: the model's default)\n"
+              "/probe                 device inventory\n"
               "/fps [pkg] [sec]       frame pacing of an app (default: foreground, 5 s)\n"
               "/thermals [sec]        temperatures and throttling\n"
               "/logcat [pkg]          errors, crashes and graphics problems\n"
               "/model [name|profile]  show or switch the model\n"
               "/approve ask|auto|deny approval for shell commands and file writes\n"
               "/tools                 list agent tools\n"
-              "/clear                 start a new conversation\n"
+              "/clear                 start a new conversation (the old one stays saved)\n"
               "/quit                  exit (Ctrl+D also works)\n"
               "Ctrl+C stops the current answer.\n");
     } else {
@@ -580,14 +782,62 @@ bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, bool
     return true;
 }
 
-int cmd_chat(const Cli&, Env& env) {
+int cmd_chat(const Cli& cli, Env& env) {
+    const std::string session_arg = cli.get("session");
+    if (cli.has("continue") && !session_arg.empty()) {
+        eprint("--continue and --session cannot be combined\n");
+        return 2;
+    }
+    if (cli.has("no-session") && (cli.has("continue") || !session_arg.empty())) {
+        eprint("--no-session cannot be combined with --continue or --session\n");
+        return 2;
+    }
     agent::Agent ag(env.cfg, env.registry, env.shell, env.workspace);
-    TerminalObserver obs;
+    ag.enable_sessions(env.sessions_dir);
+    TerminalObserver obs(true, env.cfg.show_reasoning);
     const LlmSettings& llm = env.cfg.llm;
     print(term::bold("Sledge " SLEDGE_VERSION) + term::dim("  " + tools::device_summary(env.shell)) + "\n");
     print(term::dim(strf("model: %s %s  |  device commands: %s  |  /help for commands", llm.provider.c_str(),
                          llm.model.empty() ? llm.api_url.c_str() : llm.model.c_str(), privilege_name(env.shell.mode()))) +
           "\n");
+
+    const std::string sessions_dir = agent::default_sessions_dir();
+    std::string resume_path;
+    if (!session_arg.empty()) {
+        std::string err;
+        auto path = agent::find_session(sessions_dir, session_arg, &err);
+        if (!path) {
+            eprint(term::red("error: ") + err + "\n");
+            return 2;
+        }
+        resume_path = *path;
+    } else if (cli.has("continue")) {
+        bool other_workspace = false;
+        const auto latest = agent::latest_session(agent::list_sessions(sessions_dir), env.workspace.root(), &other_workspace);
+        if (!latest) {
+            print(term::dim("no saved sessions yet; starting a new one") + "\n");
+        } else {
+            resume_path = latest->path;
+            if (other_workspace) {
+                print(term::yellow("no session for this workspace; continuing the newest one, started in " +
+                                   latest->workspace) +
+                      "\n");
+            }
+        }
+    }
+    if (!resume_path.empty()) {
+        std::string err;
+        if (!ag.resume(resume_path, &err)) {
+            eprint(term::red("error: ") + err + "\n");
+            return 1;
+        }
+        print_resumed(ag);
+    } else if (ag.sessions_enabled()) {
+        print(term::dim("session " + ag.session_id() + " (saved as you go; sledge chat --continue resumes it)") + "\n");
+    }
+    const std::string context_files = context_files_text(ag.project_context());
+    if (!context_files.empty()) print(term::dim("project instructions: " + context_files) + "\n");
+
     int64_t last_interrupt = 0;
     while (true) {
         print(term::bold(term::cyan("> ")));
@@ -610,7 +860,9 @@ int cmd_chat(const Cli&, Env& env) {
         if (text.empty()) continue;
         if (text[0] == '/') {
             bool quit = false;
-            if (!run_slash_command(text, ag, env, &quit)) print(term::yellow("unknown command; /help lists them") + "\n");
+            if (!run_slash_command(text, ag, env, obs, &quit)) {
+                print(term::yellow("unknown command; /help lists them") + "\n");
+            }
             if (quit) break;
             continue;
         }
@@ -618,7 +870,7 @@ int cmd_chat(const Cli&, Env& env) {
         agent::RunResult r = ag.run(text, obs, &g_interrupted);
         obs.finish_line();
         if (!r.error.empty()) {
-            print(term::red("error: ") + r.error + "\n");
+            print(term::red("error: ") + r.error + term::dim("  (/undo removes the prompt so you can retry)") + "\n");
         } else if (r.cancelled) {
             print(term::yellow("(stopped)") + "\n");
         }
@@ -626,6 +878,20 @@ int cmd_chat(const Cli&, Env& env) {
                              r.turns, r.tool_calls)) +
               "\n");
     }
+    return 0;
+}
+
+int cmd_sessions(const Cli& cli, Env&) {
+    const std::string dir = agent::default_sessions_dir();
+    const std::vector<agent::SessionSummary> sessions = agent::list_sessions(dir);
+    if (cli.has("json")) {
+        json::Value list = json::Value::array();
+        for (const agent::SessionSummary& s : sessions) list.push_back(agent::session_json(s));
+        print(json::obj({{"dir", dir}, {"sessions", std::move(list)}}).dump(2) + "\n");
+        return 0;
+    }
+    print(agent::format_session_list(sessions, ""));
+    if (!sessions.empty()) print(term::dim("directory: " + dir + "  |  sledge chat --continue or --session <id> resumes one") + "\n");
     return 0;
 }
 
@@ -637,6 +903,7 @@ int cmd_serve(const Cli& cli, Env& env) {
     o.require_token = !cli.has("no-token");
     o.open_browser = cli.has("open");
     o.display = static_cast<int>(cli.number("display").value_or(-1));
+    o.sessions_dir = env.sessions_dir;
     return server::run_web_ui(env.cfg, env.shell, env.registry, env.workspace, o, g_interrupted);
 }
 
@@ -740,6 +1007,12 @@ int main(int argc, char** argv) {
     ov.workspace = cli.get("workspace");
     ov.approval = cli.has("yes") ? std::string("auto") : cli.get("approval");
     ov.tool_mode = cli.get("tool-mode");
+    ov.reasoning_effort = cli.get("reasoning-effort");
+    if (!normalize_reasoning_effort(ov.reasoning_effort)) {
+        eprint(term::red("error: ") + "unknown --reasoning-effort '" + ov.reasoning_effort +
+               "' (use low, medium, high or xhigh)\n");
+        return 2;
+    }
     Config cfg = load_config(ov);
     if (!cli.get("adb-serial").empty()) cfg.shell.adb_serial = cli.get("adb-serial");
     if (cli.has("unrestricted")) cfg.unrestricted_fs = true;
@@ -751,7 +1024,8 @@ int main(int argc, char** argv) {
     // The agent's file tools never see Sledge's own config: it can hold API keys.
     Env env{cfg, DeviceShell(cfg.shell),
             tools::Workspace(cfg.workspace, cfg.unrestricted_fs, {cfg.config_path, default_config_path()}),
-            tools::build_default_registry()};
+            tools::build_default_registry(),
+            cfg.save_sessions && !cli.has("no-session") ? agent::default_sessions_dir() : std::string()};
     const std::string& c = cli.command;
     if (c == "probe") return cmd_probe(cli, env);
     if (c == "fps") return cmd_fps(cli, env);
@@ -760,6 +1034,7 @@ int main(int argc, char** argv) {
     if (c == "logcat") return cmd_logcat(cli, env);
     if (c == "ask") return cmd_ask(cli, env);
     if (c == "chat") return cmd_chat(cli, env);
+    if (c == "sessions") return cmd_sessions(cli, env);
     if (c == "serve") return cmd_serve(cli, env);
     if (c == "tools") return cmd_tools(cli, env);
     if (c == "tool") return cmd_tool(cli, env);
