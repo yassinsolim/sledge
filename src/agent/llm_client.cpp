@@ -180,6 +180,86 @@ ChatResult AnthropicStream::finish() {
     return std::move(result_);
 }
 
+// ---- the Responses API (openai-codex) ---------------------------------------------------------------------------
+
+OpenAiResponsesStream::PartialCall* OpenAiResponsesStream::call_for(const json::Value& event) {
+    const json::Value& idx = event.get("output_index");
+    if (idx.is_number()) {
+        auto it = calls_.find(idx.as_int());
+        return it == calls_.end() ? nullptr : &it->second;
+    }
+    const std::string item_id = event.get("item_id").as_string();
+    for (auto& [index, pc] : calls_) {
+        if (!item_id.empty() && pc.item_id == item_id) return &pc;
+    }
+    return calls_.empty() ? nullptr : &calls_.rbegin()->second;
+}
+
+void OpenAiResponsesStream::feed(const json::Value& event, const StreamSink* sink) {
+    const std::string& type = event.get("type").as_string();
+    if (type == "response.output_text.delta") {
+        const std::string& t = event.get("delta").as_string();
+        if (t.empty()) return;
+        result_.content += t;
+        if (sink && sink->on_content) sink->on_content(t);
+    } else if (type == "response.reasoning_summary_text.delta" || type == "response.reasoning_text.delta") {
+        const std::string& t = event.get("delta").as_string();
+        if (t.empty()) return;
+        result_.reasoning += t;
+        if (sink && sink->on_reasoning) sink->on_reasoning(t);
+    } else if (type == "response.reasoning_summary_part.added") {
+        // A new summary paragraph: keep it apart from the one before.
+        if (!result_.reasoning.empty() && result_.reasoning.back() != '\n') {
+            result_.reasoning += "\n\n";
+            if (sink && sink->on_reasoning) sink->on_reasoning("\n\n");
+        }
+    } else if (type == "response.output_item.added") {
+        const json::Value& item = event.get("item");
+        if (item.get("type").as_string() != "function_call") return;
+        const int64_t index = event.get("output_index").is_number() ? event.get("output_index").as_int() : next_index_++;
+        PartialCall& pc = calls_[index];
+        pc.item_id = item.get("id").as_string();
+        pc.call_id = item.get("call_id").as_string();
+        if (pc.call_id.empty()) pc.call_id = pc.item_id;
+        pc.name = item.get("name").as_string();
+        if (item.get("arguments").is_string()) pc.args = item.get("arguments").as_string();
+    } else if (type == "response.function_call_arguments.delta") {
+        if (PartialCall* pc = call_for(event)) pc->args += event.get("delta").as_string();
+    } else if (type == "response.function_call_arguments.done") {
+        if (PartialCall* pc = call_for(event); pc && event.get("arguments").is_string()) pc->args = event.get("arguments").as_string();
+    } else if (type == "response.output_item.done") {
+        const json::Value& item = event.get("item");
+        if (item.get("type").as_string() != "function_call") return;
+        if (PartialCall* pc = call_for(event)) {
+            if (pc->name.empty()) pc->name = item.get("name").as_string();
+            if (item.get("arguments").is_string() && !item.get("arguments").as_string().empty()) pc->args = item.get("arguments").as_string();
+        }
+    } else if (type == "response.completed" || type == "response.incomplete" || type == "response.done") {
+        const json::Value& response = event.get("response");
+        const json::Value& usage = response.get("usage");
+        if (usage.get("input_tokens").is_number()) result_.prompt_tokens = usage.get("input_tokens").as_int();
+        if (usage.get("output_tokens").is_number()) result_.completion_tokens = usage.get("output_tokens").as_int();
+        const std::string incomplete = response.get("incomplete_details").get("reason").as_string();
+        if (type == "response.incomplete") {
+            result_.finish_reason = incomplete == "max_output_tokens" ? "length" : (incomplete.empty() ? "incomplete" : incomplete);
+        } else {
+            result_.finish_reason = calls_.empty() ? "stop" : "tool_calls";
+        }
+    } else if (type == "response.failed") {
+        const json::Value& e = event.get("response").get("error");
+        result_.error = e.get("message").string_or(e.is_object() ? e.dump() : "the response failed");
+    } else if (type == "error") {
+        const json::Value& e = event.get("error").is_object() ? event.get("error") : event;
+        result_.error = e.get("message").string_or(event.dump());
+    }
+}
+
+ChatResult OpenAiResponsesStream::finish() {
+    for (auto& [index, pc] : calls_) result_.tool_calls.push_back(finish_call(pc.call_id, pc.name, pc.args));
+    calls_.clear();
+    return std::move(result_);
+}
+
 // ---- client ---------------------------------------------------------------------------
 
 LlmClient::LlmClient(LlmSettings settings) : s_(std::move(settings)) {}
@@ -235,7 +315,95 @@ ChatResult LlmClient::parse_anthropic_response(const json::Value& body) {
     return r;
 }
 
+ChatResult LlmClient::parse_responses_response(const json::Value& response) {
+    ChatResult r;
+    if (response.contains("error") && !response.get("error").is_null()) {
+        const json::Value& e = response.get("error");
+        r.error = e.is_object() ? e.get("message").string_or(e.dump()) : e.dump();
+        return r;
+    }
+    for (const json::Value& item : response.get("output").as_array()) {
+        const std::string& type = item.get("type").as_string();
+        if (type == "message") {
+            for (const json::Value& part : item.get("content").as_array()) {
+                if (part.get("type").as_string() == "output_text") r.content += part.get("text").as_string();
+            }
+        } else if (type == "reasoning") {
+            for (const json::Value& part : item.get("summary").as_array()) {
+                r.reasoning += (r.reasoning.empty() ? "" : "\n\n") + part.get("text").as_string();
+            }
+        } else if (type == "function_call") {
+            std::string id = item.get("call_id").as_string();
+            if (id.empty()) id = item.get("id").as_string();
+            r.tool_calls.push_back(finish_call(std::move(id), item.get("name").as_string(), item.get("arguments").as_string()));
+        }
+    }
+    r.finish_reason = r.tool_calls.empty() ? "stop" : "tool_calls";
+    const json::Value& usage = response.get("usage");
+    if (usage.get("input_tokens").is_number()) r.prompt_tokens = usage.get("input_tokens").as_int();
+    if (usage.get("output_tokens").is_number()) r.completion_tokens = usage.get("output_tokens").as_int();
+    return r;
+}
+
+json::Value LlmClient::build_codex_responses_body(const std::vector<Message>& messages, const json::Value& tools) const {
+    std::string instructions;
+    json::Value input = json::Value::array();
+    for (const Message& m : messages) {
+        switch (m.role) {
+            case Role::System:
+                instructions += (instructions.empty() ? "" : "\n\n") + m.content;
+                break;
+            case Role::User:
+                input.push_back(json::obj({{"type", "message"},
+                                           {"role", "user"},
+                                           {"content", json::arr({json::obj({{"type", "input_text"}, {"text", m.content}})})}}));
+                break;
+            case Role::Assistant:
+                if (!m.content.empty()) {
+                    input.push_back(json::obj({{"type", "message"},
+                                               {"role", "assistant"},
+                                               {"content", json::arr({json::obj({{"type", "output_text"}, {"text", m.content}})})}}));
+                }
+                for (const ToolCall& tc : m.tool_calls) {
+                    input.push_back(json::obj({{"type", "function_call"},
+                                               {"call_id", tc.id},
+                                               {"name", tc.name},
+                                               {"arguments", tc.arguments.is_null() ? std::string("{}") : tc.arguments.dump()}}));
+                }
+                break;
+            case Role::Tool:
+                input.push_back(json::obj({{"type", "function_call_output"},
+                                           {"call_id", m.tool_call_id},
+                                           {"output", m.content.empty() ? std::string("(no output)") : m.content}}));
+                break;
+        }
+    }
+    json::Value req = json::Value::object();
+    if (!s_.model.empty()) req.set("model", s_.model);
+    req.set("instructions", instructions);
+    req.set("input", std::move(input));
+    if (!tools.empty()) {
+        json::Value list = json::Value::array();
+        for (const json::Value& t : tools.as_array()) {
+            const json::Value& fn = t.get("function");
+            list.push_back(json::obj({{"type", "function"},
+                                      {"name", fn.get("name")},
+                                      {"description", fn.get("description")},
+                                      {"parameters", fn.get("parameters")}}));
+        }
+        req.set("tools", std::move(list));
+        req.set("tool_choice", "auto");
+    }
+    req.set("store", false);
+    req.set("stream", true);  // the ChatGPT backend only answers as an event stream
+    json::Value reasoning = json::obj({{"summary", "auto"}});
+    if (!s_.reasoning_effort.empty()) reasoning.set("effort", s_.reasoning_effort);
+    req.set("reasoning", std::move(reasoning));
+    return req;
+}
+
 json::Value LlmClient::build_request(const std::vector<Message>& messages, const json::Value& tools, bool stream) const {
+    if (s_.codex_provider()) return build_codex_responses_body(messages, tools);
     return s_.anthropic() ? build_anthropic(messages, tools, stream) : build_openai(messages, tools, stream);
 }
 
@@ -399,7 +567,16 @@ http::Headers LlmClient::request_headers(bool stream) const {
     add_default("Content-Type", "application/json");
     add_default("Accept", stream ? "text/event-stream" : "application/json");
     if (s_.anthropic()) {
-        if (!s_.api_key.empty()) add_default("x-api-key", s_.api_key);
+        // A Claude subscription token (`claude setup-token`, sk-ant-oat...) is a bearer token and says so in a beta
+        // header; an API key (sk-ant-api...) goes in x-api-key.
+        if (!s_.api_key.empty()) {
+            if (s_.anthropic_oauth || s_.api_key.rfind("sk-ant-oat", 0) == 0) {
+                add_default("Authorization", "Bearer " + s_.api_key);
+                add_default("anthropic-beta", "oauth-2025-04-20");
+            } else {
+                add_default("x-api-key", s_.api_key);
+            }
+        }
         add_default("anthropic-version", "2023-06-01");
     } else {
         if (!s_.api_key.empty()) add_default("Authorization", "Bearer " + s_.api_key);
@@ -434,7 +611,7 @@ void LlmClient::postprocess(ChatResult& r, const json::Value& tools) const {
 ChatResult LlmClient::chat_once(const std::string& body, const StreamSink* sink, const std::atomic<bool>* cancel,
                                 bool* streamed_output) const {
     const int64_t start = monotonic_ms();
-    const bool stream = s_.stream;
+    const bool stream = s_.stream || s_.codex_provider();
     StreamFilter filter(
         [&](std::string_view s) {
             *streamed_output = true;
@@ -451,6 +628,7 @@ ChatResult LlmClient::chat_once(const std::string& body, const StreamSink* sink,
                         }};
     OpenAiStream openai_stream;
     AnthropicStream anthropic_stream;
+    OpenAiResponsesStream responses_stream;
     http::SseParser sse;
     std::string raw;
     bool got_event = false;
@@ -469,6 +647,8 @@ ChatResult LlmClient::chat_once(const std::string& body, const StreamSink* sink,
                 got_event = true;
                 if (s_.anthropic()) {
                     anthropic_stream.feed(*j, &filtered);
+                } else if (s_.codex_provider()) {
+                    responses_stream.feed(*j, &filtered);
                 } else {
                     openai_stream.feed(*j, &filtered);
                 }
@@ -478,11 +658,14 @@ ChatResult LlmClient::chat_once(const std::string& body, const StreamSink* sink,
     }
     http::Response resp = http::request("POST", s_.api_url, request_headers(stream), body, opt);
 
+    const auto finish_stream = [&] {
+        return s_.anthropic() ? anthropic_stream.finish() : s_.codex_provider() ? responses_stream.finish() : openai_stream.finish();
+    };
     ChatResult r;
     r.http_status = resp.status;
     if (resp.cancelled || (cancel && cancel->load())) {
         filter.finish();
-        r = s_.anthropic() ? anthropic_stream.finish() : openai_stream.finish();
+        r = finish_stream();
         r.cancelled = true;
         r.error = "cancelled";
         return r;
@@ -506,7 +689,7 @@ ChatResult LlmClient::chat_once(const std::string& body, const StreamSink* sink,
     const std::string& plain = stream ? raw : resp.body;
     if (stream && got_event) {
         filter.finish();
-        r = s_.anthropic() ? anthropic_stream.finish() : openai_stream.finish();
+        r = finish_stream();
     } else {
         // Non-streaming request, or a server that ignored "stream": true.
         json::ParseError err;
@@ -515,7 +698,9 @@ ChatResult LlmClient::chat_once(const std::string& body, const StreamSink* sink,
             r.error = "unexpected response from " + s_.api_url + ": " + std::string(utf8_prefix(trim(plain), 300));
             return r;
         }
-        r = s_.anthropic() ? parse_anthropic_response(*j) : parse_openai_response(*j);
+        r = s_.anthropic() ? parse_anthropic_response(*j)
+            : s_.codex_provider()   ? parse_responses_response(j->contains("response") ? j->get("response") : *j)
+                           : parse_openai_response(*j);
         if (r.error.empty()) {
             if (!r.reasoning.empty() && sink && sink->on_reasoning) sink->on_reasoning(r.reasoning);
             filter.feed(r.content);
@@ -538,10 +723,12 @@ ChatResult LlmClient::chat(const std::vector<Message>& messages, const json::Val
     }
     ChatResult r = LlmClient(with_auth(s_, auth)).send(messages, tools, sink, cancel);
     const ProviderInfo* info = find_provider(s_.provider);
-    if (r.http_status == 401 && info && info->auth == AuthKind::OAuthCopilot && r.content.empty() && !r.cancelled) {
-        // A Copilot token the server no longer accepts (revoked, or the clock is off): renew it once and try again.
+    if (r.http_status == 401 && info && (info->auth == AuthKind::OAuthCopilot || info->auth == AuthKind::OAuthCodex) &&
+        r.content.empty() && !r.cancelled) {
+        // A Copilot or ChatGPT token the server no longer accepts (revoked, or the clock is off): renew it once and try
+        // again.
         const ResolvedAuth renewed = resolve_auth(s_, true, cancel);
-        if (renewed.ok) r = LlmClient(with_auth(s_, renewed)).send(messages, tools, sink, cancel);
+        if (renewed.ok && renewed.api_key != auth.api_key) r = LlmClient(with_auth(s_, renewed)).send(messages, tools, sink, cancel);
     }
     if ((r.http_status == 401 || r.http_status == 403) && auth.api_key.empty() && info && info->auth == AuthKind::ApiKey) {
         std::string hint = "run `sledge login " + info->name + "`";
@@ -592,7 +779,7 @@ ChatResult LlmClient::send(const std::vector<Message>& messages, const json::Val
 std::string models_url(const std::string& chat_url) {
     std::string u(trim(chat_url));
     while (!u.empty() && u.back() == '/') u.pop_back();
-    for (const std::string_view leaf : {"/chat/completions", "/messages"}) {
+    for (const std::string_view leaf : {"/chat/completions", "/messages", "/responses"}) {
         if (u.size() > leaf.size() && u.compare(u.size() - leaf.size(), leaf.size(), leaf) == 0) {
             u.resize(u.size() - leaf.size());
             return u + "/models";
@@ -619,7 +806,7 @@ std::vector<ModelInfo> parse_model_list(const json::Value& body, std::string_vie
             if (item.is_string()) {
                 m.id = item.as_string();
             } else {
-                for (const char* key : {"id", "model", "name"}) {
+                for (const char* key : {"id", "slug", "model", "name"}) {
                     if (item.get(key).is_string() && !item.get(key).as_string().empty()) {
                         m.id = item.get(key).as_string();
                         break;
@@ -665,6 +852,7 @@ ModelList fetch_provider_models(const LlmSettings& settings, const std::atomic<b
     }
     out.url = models_url(live.api_url);
     if (live.anthropic()) out.url += "?limit=1000";  // the default page is 20
+    if (live.codex_provider()) out.url += std::string("?client_version=") + kCodexClientVersion;
     http::RequestOptions opt;
     opt.connect_timeout_ms = 15000;
     opt.idle_timeout_ms = 30000;

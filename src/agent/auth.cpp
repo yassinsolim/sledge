@@ -54,7 +54,9 @@ std::optional<StoredCredential> credential_from_json(std::string_view provider, 
     c.provider = std::string(provider);
     c.type = o.get("type").as_string();
     if (c.type.empty()) c.type = o.contains("github_token") ? "oauth_copilot" : "api_key";
-    if (c.type != "api_key" && c.type != "oauth_copilot") return std::nullopt;
+    if (c.type != "api_key" && c.type != "oauth_copilot" && c.type != "oauth_codex" && c.type != "oauth_anthropic") {
+        return std::nullopt;
+    }
     c.api_key = o.get("api_key").as_string();
     c.api_url = o.get("api_url").as_string();
     c.default_model = o.get("default_model").as_string();
@@ -62,6 +64,10 @@ std::optional<StoredCredential> credential_from_json(std::string_view provider, 
     c.copilot_token = o.get("copilot_token").as_string();
     c.copilot_expires_at = o.get("copilot_expires_at").as_int();
     c.api_base = o.get("api_base").as_string();
+    c.access_token = o.get("access_token").as_string();
+    c.refresh_token = o.get("refresh_token").as_string();
+    c.expires_at = o.get("expires_at").as_int();
+    c.account_id = o.get("account_id").as_string();
     return c;
 }
 
@@ -75,9 +81,12 @@ void fill_entry(json::Value& entry, const StoredCredential& c) {
         }
     };
     entry.set("type", c.type);
-    if (c.oauth()) {
+    constexpr const char* kCopilotKeys[] = {"github_token", "copilot_token", "copilot_expires_at", "api_base"};
+    constexpr const char* kCodexKeys[] = {"access_token", "refresh_token", "expires_at", "account_id"};
+    if (c.copilot()) {
         entry.erase("api_key");
         entry.erase("api_url");
+        for (const char* key : kCodexKeys) entry.erase(key);
         entry.set("github_token", c.github_token);
         put("copilot_token", c.copilot_token);
         if (c.copilot_token.empty()) {
@@ -86,8 +95,17 @@ void fill_entry(json::Value& entry, const StoredCredential& c) {
             entry.set("copilot_expires_at", c.copilot_expires_at);
         }
         put("api_base", c.api_base);
+    } else if (c.codex()) {
+        entry.erase("api_key");
+        entry.erase("api_url");
+        for (const char* key : kCopilotKeys) entry.erase(key);
+        entry.set("access_token", c.access_token);
+        put("refresh_token", c.refresh_token);
+        entry.set("expires_at", c.expires_at);
+        put("account_id", c.account_id);
     } else {
-        for (const char* key : {"github_token", "copilot_token", "copilot_expires_at", "api_base"}) entry.erase(key);
+        for (const char* key : kCopilotKeys) entry.erase(key);
+        for (const char* key : kCodexKeys) entry.erase(key);
         entry.set("api_key", c.api_key);
         put("api_url", c.api_url);
     }
@@ -180,7 +198,7 @@ ResolvedAuth resolve_copilot(const LlmSettings& s, bool force_refresh, const std
     std::optional<StoredCredential> stored;
     if (!s.auth_path.empty()) {
         stored = load_credential(s.auth_path, "github-copilot");
-        if (stored && !stored->oauth()) stored.reset();
+        if (stored && !stored->copilot()) stored.reset();
     }
     // The GitHub token: given explicitly or through $GITHUB_COPILOT_TOKEN (finalize_llm put either in api_key), else
     // the one the device sign-in saved.
@@ -229,7 +247,7 @@ ResolvedAuth resolve_copilot(const LlmSettings& s, bool force_refresh, const std
         remember_session(github, session);
         // Keep the renewed token next to the login it belongs to (read again: another process may have saved meanwhile).
         if (!s.auth_path.empty()) {
-            if (auto latest = load_credential(s.auth_path, "github-copilot"); latest && latest->oauth() && latest->github_token == github) {
+            if (auto latest = load_credential(s.auth_path, "github-copilot"); latest && latest->copilot() && latest->github_token == github) {
                 latest->copilot_token = session.token;
                 latest->copilot_expires_at = session.expires_at;
                 latest->api_base = session.api_base;
@@ -240,6 +258,166 @@ ResolvedAuth resolve_copilot(const LlmSettings& s, bool force_refresh, const std
     }
     r.api_key = session.token;
     r.api_url = trim_slashes(session.api_base) + "/chat/completions";
+    return r;
+}
+
+// ---- ChatGPT (OpenAI Codex) helpers ---------------------------------------------------------------------------------
+
+std::optional<std::string> base64url_decode(std::string_view in) {
+    std::string out;
+    out.reserve(in.size() * 3 / 4);
+    uint32_t acc = 0;
+    int bits = 0;
+    for (const char ch : in) {
+        int v;
+        if (ch >= 'A' && ch <= 'Z') v = ch - 'A';
+        else if (ch >= 'a' && ch <= 'z') v = ch - 'a' + 26;
+        else if (ch >= '0' && ch <= '9') v = ch - '0' + 52;
+        else if (ch == '-' || ch == '+') v = 62;
+        else if (ch == '_' || ch == '/') v = 63;
+        else if (ch == '=') break;
+        else return std::nullopt;
+        acc = (acc << 6) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<char>((acc >> bits) & 0xFF));
+        }
+    }
+    return out;
+}
+
+// The claims of a JWT (its second, base64url-encoded segment); null when `jwt` is not one.
+std::optional<json::Value> jwt_claims(std::string_view jwt) {
+    const size_t a = jwt.find('.');
+    if (a == std::string_view::npos) return std::nullopt;
+    const size_t b = jwt.find('.', a + 1);
+    if (b == std::string_view::npos) return std::nullopt;
+    auto payload = base64url_decode(jwt.substr(a + 1, b - a - 1));
+    if (!payload) return std::nullopt;
+    auto claims = json::parse(*payload);
+    if (!claims || !claims->is_object()) return std::nullopt;
+    return claims;
+}
+
+// A JSON number or a numeric string ("5"), as OpenAI's device endpoints send `interval`.
+int64_t number_or_string(const json::Value& v, int64_t fallback) {
+    if (v.is_number()) return v.as_int();
+    if (v.is_string()) {
+        if (auto n = parse_int(v.as_string())) return *n;
+    }
+    return fallback;
+}
+
+http::RequestOptions codex_options(const std::atomic<bool>* cancel) { return github_options(cancel); }
+
+struct CodexTokens {
+    std::string access_token, refresh_token, id_token, account_id;
+    int64_t expires_at = 0;
+};
+
+struct CodexTokenReply {
+    bool ok = false;
+    bool cancelled = false;
+    int http_status = 0;
+    std::string error;
+    CodexTokens tokens;
+};
+
+// POST <auth>/oauth/token with a form body (authorization_code or refresh_token grant).
+CodexTokenReply codex_token_request(const CodexEndpoints& endpoints, const std::string& form,
+                                    const std::atomic<bool>* cancel, const std::string& what) {
+    CodexTokenReply out;
+    const http::Response resp =
+        http::request("POST", trim_slashes(endpoints.auth) + "/oauth/token",
+                      {{"Accept", "application/json"}, {"Content-Type", "application/x-www-form-urlencoded"}}, form,
+                      codex_options(cancel));
+    out.http_status = resp.status;
+    if (resp.cancelled) {
+        out.cancelled = true;
+        out.error = "cancelled";
+        return out;
+    }
+    if (!resp.error.empty()) {
+        out.error = "cannot reach OpenAI to " + what + ": " + resp.error;
+        return out;
+    }
+    if (!resp.ok()) {
+        out.error = "OpenAI refused to " + what + " (" + describe_failure(resp) + ")";
+        return out;
+    }
+    auto body = json_body(resp);
+    if (!body || body->get("access_token").as_string().empty()) {
+        out.error = "OpenAI answered the token request without an access token";
+        return out;
+    }
+    CodexTokens& t = out.tokens;
+    t.access_token = body->get("access_token").as_string();
+    t.refresh_token = body->get("refresh_token").as_string();
+    t.id_token = body->get("id_token").as_string();
+    t.account_id = decode_codex_account_id(t.access_token);
+    if (t.account_id.empty()) t.account_id = decode_codex_account_id(t.id_token);
+    const int64_t lifetime = number_or_string(body->get("expires_in"), 0);
+    if (lifetime > 0) {
+        t.expires_at = wall_ms() / 1000 + lifetime;
+    } else if (auto claims = jwt_claims(t.access_token); claims && claims->get("exp").is_number()) {
+        t.expires_at = claims->get("exp").as_int();
+    } else {
+        t.expires_at = wall_ms() / 1000 + 3600;
+    }
+    out.ok = true;
+    return out;
+}
+
+ResolvedAuth resolve_codex(const LlmSettings& s, bool force_refresh, const std::atomic<bool>* cancel) {
+    ResolvedAuth r;
+    r.headers = {{"OpenAI-Beta", "responses=experimental"}, {"originator", "sledge"}};
+    const int64_t now = wall_ms() / 1000;
+    const auto finish = [&](const std::string& token, const std::string& account) {
+        r.api_key = token;
+        if (!account.empty()) r.headers.push_back({"chatgpt-account-id", account});
+        return r;
+    };
+
+    // A token given explicitly or through $OPENAI_CODEX_TOKEN: used as it is (it cannot be renewed).
+    if (!s.api_key.empty()) {
+        r.source = env("OPENAI_CODEX_TOKEN") == s.api_key ? "env" : "config";
+        return finish(s.api_key, decode_codex_account_id(s.api_key));
+    }
+    std::optional<StoredCredential> stored;
+    if (!s.auth_path.empty()) {
+        stored = load_credential(s.auth_path, "openai-codex");
+        if (stored && !stored->codex()) stored.reset();
+    }
+    if (!stored || (stored->access_token.empty() && stored->refresh_token.empty())) {
+        r.ok = false;
+        r.error = "not signed in to OpenAI Codex: run `sledge login openai-codex` (or set OPENAI_CODEX_TOKEN to a "
+                  "ChatGPT access token)";
+        return r;
+    }
+    r.source = "auth.json";
+    const bool stale = stored->access_token.empty() || stored->expires_at - now <= kCodexRefreshMarginSec;
+    if (!force_refresh && !stale) return finish(stored->access_token, stored->account_id);
+    if (stored->refresh_token.empty()) {
+        // Nothing to renew it with, but a token that has not expired yet still works.
+        if (!force_refresh && !stored->access_token.empty() && stored->expires_at > now) {
+            return finish(stored->access_token, stored->account_id);
+        }
+        r.ok = false;
+        r.error = "the saved ChatGPT token has expired and there is no refresh token to renew it: run `sledge login "
+                  "openai-codex`";
+        return r;
+    }
+    const CodexLoginResult renewed = refresh_codex_token(s.auth_path, s.codex, cancel);
+    if (renewed.ok) return finish(renewed.credential.access_token, renewed.credential.account_id);
+    // Another sledge process may have renewed it first (refresh tokens are single-use): use what it saved.
+    if (auto latest = load_credential(s.auth_path, "openai-codex");
+        latest && latest->codex() && latest->access_token != stored->access_token && !latest->access_token.empty() &&
+        latest->expires_at - now > kCodexRefreshMarginSec) {
+        return finish(latest->access_token, latest->account_id);
+    }
+    r.ok = false;
+    r.error = renewed.error;
     return r;
 }
 
@@ -480,6 +658,154 @@ void forget_copilot_sessions() {
     sessions().clear();
 }
 
+// ---- ChatGPT subscription (OpenAI Codex) --------------------------------------------------------------------------
+
+std::string decode_codex_account_id(std::string_view jwt) {
+    auto claims = jwt_claims(jwt);
+    if (!claims) return {};
+    return claims->get("https://api.openai.com/auth").get("chatgpt_account_id").as_string();
+}
+
+CodexLoginResult codex_device_login(const std::string& auth_path, const CodexLoginOptions& opt) {
+    CodexLoginResult out;
+    const auto fail = [&](std::string message) {
+        out.error = std::move(message);
+        return out;
+    };
+    const auto cancelled = [&] {
+        out.cancelled = true;
+        out.error = "cancelled";
+        return out;
+    };
+    const std::string base = trim_slashes(opt.codex.auth);
+    const http::Headers json_headers = {{"Accept", "application/json"}, {"Content-Type", "application/json"}};
+
+    // 1. Ask for a user code.
+    const http::Response code_resp =
+        http::request("POST", base + "/api/accounts/deviceauth/usercode", json_headers,
+                      json::obj({{"client_id", kCodexClientId}}).dump(), codex_options(opt.cancel));
+    if (code_resp.cancelled) return cancelled();
+    out.http_status = code_resp.status;
+    auto code_json = code_resp.ok() ? json_body(code_resp) : std::nullopt;
+    if (!code_json) return fail("OpenAI did not hand out a sign-in code (" + describe_failure(code_resp) + ")");
+    DeviceCode dc;
+    dc.device_code = code_json->get("device_auth_id").as_string();
+    dc.user_code = code_json->get("user_code").as_string();
+    if (dc.user_code.empty()) dc.user_code = code_json->get("usercode").as_string();
+    dc.verification_uri = base + "/codex/device";
+    dc.interval = static_cast<int>(number_or_string(code_json->get("interval"), 5));
+    dc.expires_in = 900;  // the device code lives 15 minutes
+    if (dc.device_code.empty() || dc.user_code.empty()) return fail("OpenAI's sign-in code answer was incomplete");
+
+    // 2. Tell the user where to go.
+    if (opt.on_code) {
+        opt.on_code(dc);
+    } else {
+        std::fputs(("Open " + dc.verification_uri + " and enter code: " + dc.user_code + "\n").c_str(), stdout);
+        std::fflush(stdout);
+    }
+
+    // 3. Poll until the user approves: 403 and 404 mean "not yet".
+    const int64_t interval_ms = std::max(1, dc.interval) * 1000LL;
+    const int64_t limit_ms = dc.expires_in * 1000LL;
+    int64_t waited_ms = 0;
+    int transient_failures = 0;
+    const std::string poll_body =
+        json::obj({{"device_auth_id", dc.device_code}, {"user_code", dc.user_code}}).dump();
+    std::string authorization_code, code_verifier;
+    while (authorization_code.empty()) {
+        if (waited_ms >= limit_ms) return fail("the sign-in code expired before it was approved; run the login again");
+        const bool waited = opt.wait ? opt.wait(interval_ms) : sleep_cancellable(interval_ms, opt.cancel);
+        if (!waited || (opt.cancel && opt.cancel->load())) return cancelled();
+        waited_ms += interval_ms;
+        const http::Response poll = http::request("POST", base + "/api/accounts/deviceauth/token", json_headers,
+                                                  poll_body, codex_options(opt.cancel));
+        if (poll.cancelled) return cancelled();
+        if (poll.error.empty() && (poll.status == 403 || poll.status == 404)) {
+            transient_failures = 0;
+            continue;
+        }
+        if (!poll.ok()) {
+            // A network blip or a gateway error: polled again a few times before giving up.
+            const bool transient = !poll.error.empty() || poll.status >= 500 || poll.status == 429;
+            if (!transient || ++transient_failures > 3) {
+                out.http_status = poll.status;
+                return fail("OpenAI refused the sign-in (" + describe_failure(poll) + ")");
+            }
+            continue;
+        }
+        auto j = json_body(poll);
+        if (!j) {
+            if (++transient_failures > 3) return fail("OpenAI stopped answering the sign-in poll (" + describe_failure(poll) + ")");
+            continue;
+        }
+        authorization_code = j->get("authorization_code").as_string();
+        code_verifier = j->get("code_verifier").as_string();
+        if (authorization_code.empty()) return fail("OpenAI approved the sign-in but sent no authorization code");
+    }
+
+    // 4. Exchange the authorization code for tokens.
+    const std::string form = "grant_type=authorization_code&client_id=" + http::url_encode(kCodexClientId) +
+                             "&code=" + http::url_encode(authorization_code) +
+                             "&code_verifier=" + http::url_encode(code_verifier) +
+                             "&redirect_uri=" + http::url_encode(kCodexRedirectUri);
+    const CodexTokenReply ex = codex_token_request(opt.codex, form, opt.cancel, "exchange the sign-in code");
+    out.http_status = ex.http_status;
+    if (ex.cancelled) return cancelled();
+    if (!ex.ok) return fail(ex.error);
+    if (ex.tokens.refresh_token.empty()) return fail("OpenAI answered the token request without a refresh token");
+
+    StoredCredential cred;
+    cred.provider = "openai-codex";
+    cred.type = "oauth_codex";
+    cred.access_token = ex.tokens.access_token;
+    cred.refresh_token = ex.tokens.refresh_token;
+    cred.expires_at = ex.tokens.expires_at;
+    cred.account_id = ex.tokens.account_id;
+    if (auto previous = load_credential(auth_path, "openai-codex")) cred.default_model = previous->default_model;
+    std::string save_error;
+    if (!save_credential(auth_path, cred, &save_error)) return fail("signed in, but the login could not be saved: " + save_error);
+    out.ok = true;
+    out.credential = std::move(cred);
+    return out;
+}
+
+CodexLoginResult refresh_codex_token(const std::string& auth_path, const CodexEndpoints& endpoints,
+                                     const std::atomic<bool>* cancel) {
+    CodexLoginResult out;
+    auto stored = load_credential(auth_path, "openai-codex");
+    if (!stored || !stored->codex()) {
+        out.error = "not signed in to OpenAI Codex: run `sledge login openai-codex`";
+        return out;
+    }
+    if (stored->refresh_token.empty()) {
+        out.error = "the saved ChatGPT login has no refresh token: run `sledge login openai-codex`";
+        return out;
+    }
+    const std::string form = "grant_type=refresh_token&client_id=" + http::url_encode(kCodexClientId) +
+                             "&refresh_token=" + http::url_encode(stored->refresh_token);
+    const CodexTokenReply rep = codex_token_request(endpoints, form, cancel, "renew the ChatGPT token");
+    out.http_status = rep.http_status;
+    out.cancelled = rep.cancelled;
+    if (!rep.ok) {
+        out.error = rep.error;
+        if (rep.http_status == 400 || rep.http_status == 401) out.error += ": run `sledge login openai-codex` to sign in again";
+        return out;
+    }
+    stored->access_token = rep.tokens.access_token;
+    if (!rep.tokens.refresh_token.empty()) stored->refresh_token = rep.tokens.refresh_token;
+    stored->expires_at = rep.tokens.expires_at;
+    if (!rep.tokens.account_id.empty()) stored->account_id = rep.tokens.account_id;
+    std::string save_error;
+    if (!save_credential(auth_path, *stored, &save_error)) {
+        out.error = "renewed the ChatGPT token, but it could not be saved: " + save_error;
+        return out;
+    }
+    out.ok = true;
+    out.credential = std::move(*stored);
+    return out;
+}
+
 // ---- what a request needs --------------------------------------------------------------------------------------------
 
 std::string resolve_api_key(const LlmSettings& s, std::string* source) {
@@ -508,14 +834,21 @@ std::string resolve_api_key(const LlmSettings& s, std::string* source) {
 ResolvedAuth resolve_auth(const LlmSettings& s, bool force_refresh, const std::atomic<bool>* cancel) {
     const ProviderInfo* info = find_provider(s.provider);
     if (info && info->auth == AuthKind::OAuthCopilot) return resolve_copilot(s, force_refresh, cancel);
+    if (info && info->auth == AuthKind::OAuthCodex) return resolve_codex(s, force_refresh, cancel);
     ResolvedAuth r;
     r.api_key = resolve_api_key(s, &r.source);
+    if (s.anthropic() && r.source == "auth.json") {
+        // A Claude subscription token saved by `sledge login anthropic` goes out as a bearer token.
+        auto stored = load_credential(s.auth_path, s.provider);
+        r.anthropic_oauth = stored && stored->type == "oauth_anthropic";
+    }
     return r;
 }
 
 LlmSettings with_auth(const LlmSettings& s, const ResolvedAuth& auth) {
     LlmSettings out = s;
     out.api_key = auth.api_key;
+    out.anthropic_oauth = auth.anthropic_oauth;
     const ProviderInfo* info = find_provider(s.provider);
     // The endpoint the sign-in dictates replaces only the built-in one: an explicit api_url stays.
     if (!auth.api_url.empty() && (!info || s.api_url == normalize_endpoint(info->url, s.anthropic()))) out.api_url = auth.api_url;
@@ -543,7 +876,7 @@ std::vector<ProviderStatus> provider_statuses(const std::string& auth_path) {
         } else if (st.env_set) {
             st.auth = "env";
         } else if (cred) {
-            st.auth = cred->oauth() ? "oauth" : "api_key";
+            st.auth = cred->type == "api_key" ? "api_key" : "oauth";
         } else {
             st.auth = "none";
         }

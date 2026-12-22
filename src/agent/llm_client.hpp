@@ -1,6 +1,6 @@
 // Chat client for OpenAI-compatible servers (Fenrir, llama-server, Ollama, OpenAI, OpenRouter, Gemini, GitHub Copilot,
-// xAI, DeepSeek, Groq, Mistral, Together, Fireworks, Cerebras, Moonshot, Z.AI, any custom endpoint) and the Anthropic
-// Messages API, with SSE streaming.
+// xAI, DeepSeek, Groq, Mistral, Together, Fireworks, Cerebras, Moonshot, Z.AI, any custom endpoint), the Anthropic
+// Messages API and the ChatGPT subscription's Responses API (openai-codex), with SSE streaming.
 #pragma once
 
 #include <atomic>
@@ -75,6 +75,24 @@ private:
     std::map<int64_t, Block> blocks_;
 };
 
+// The OpenAI Responses API's event stream, as the ChatGPT backend sends it (response.output_text.delta,
+// response.reasoning_summary_text.delta, response.output_item.added + response.function_call_arguments.delta/done,
+// response.completed, response.failed, error). Unit-tested.
+class OpenAiResponsesStream {
+public:
+    void feed(const json::Value& event, const StreamSink* sink);
+    ChatResult finish();
+
+private:
+    struct PartialCall {
+        std::string item_id, call_id, name, args;
+    };
+    PartialCall* call_for(const json::Value& event);
+    ChatResult result_;
+    std::map<int64_t, PartialCall> calls_;
+    int64_t next_index_ = 1 << 20;  // events that carry no output_index are numbered after the ones that do
+};
+
 class LlmClient {
 public:
     explicit LlmClient(LlmSettings settings);
@@ -88,10 +106,14 @@ public:
                     const std::atomic<bool>* cancel) const;
 
     json::Value build_request(const std::vector<Message>& messages, const json::Value& tools, bool stream) const;
+    // The `openai-codex` request: {"model", "instructions", "input": [...], "tools": [...], "store": false,
+    // "stream": true, "reasoning": {...}} for POST .../codex/responses.
+    json::Value build_codex_responses_body(const std::vector<Message>& messages, const json::Value& tools) const;
     http::Headers request_headers(bool stream) const;
 
     static ChatResult parse_openai_response(const json::Value& body);
     static ChatResult parse_anthropic_response(const json::Value& body);
+    static ChatResult parse_responses_response(const json::Value& response);
     // Normalizes tool calls and reasoning after a response (XML extraction etc.).
     void postprocess(ChatResult& r, const json::Value& tools) const;
 
@@ -125,7 +147,7 @@ struct ModelList {
 };
 
 // The /models endpoint that belongs to a chat endpoint: ".../v1/chat/completions" -> ".../v1/models",
-// ".../v1/messages" -> ".../v1/models"; any other path falls back to <origin>/v1/models.
+// ".../v1/messages" -> ".../v1/models", ".../codex/responses" -> ".../codex/models"; any other path falls back to <origin>/v1/models.
 std::string models_url(const std::string& chat_url);
 // The models in a /models answer: OpenAI's {"data": [...]}, Ollama and Fenrir's {"models": [...]}, Together's bare
 // array. Gemini's "models/" prefix is dropped, and GitHub Copilot's list is cut to the chat models its model picker

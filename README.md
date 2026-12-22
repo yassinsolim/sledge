@@ -9,7 +9,7 @@ Sledge is developed on an AYN Thor Max (Snapdragon 8 Gen 2, Adreno 740, Android 
 - **One binary.** About 1.6 MB for arm64, stripped, with libc++ linked in. OpenCL and Vulkan are loaded with `dlopen` at runtime, so building needs no vendor libraries.
 - **No dependencies.** Its own JSON parser and HTTP/1.1 client and server on POSIX sockets. HTTPS requests go through the system `curl`, so the binary carries no TLS stack or CA bundle.
 - **Real measurements.** Frame times from `gfxinfo` or SurfaceFlinger with exact p50/p90/p95/p99, jank against both the 60 Hz and 120 Hz budgets, thermal zones with throttling detection, Perfetto traces set up for games, and logcat with crashes, ANRs and Vulkan/GLES errors pulled out.
-- **Any model, any provider.** A local OpenAI-compatible server such as [Fenrir](https://github.com/yassinsolim/fenrir), `llama-server` or Ollama, or 15 hosted providers: GitHub Copilot (signed in with a code in the browser), Claude, GPT, Gemini, OpenRouter, Grok, DeepSeek, Groq, Mistral, Together, Fireworks, Cerebras, Kimi, GLM and any endpoint of your own. `sledge login` signs in right on the handheld and `/model provider/model` switches in the middle of a chat. Native `tool_calls`, Qwen-style `<tool_call>` XML and Muse Glimmer's `<atem:function_calls>` blocks all work, and the model's thinking (`reasoning_content` or `<think>`) is shown apart from its answer.
+- **Any model, any provider.** A local OpenAI-compatible server such as [Fenrir](https://github.com/yassinsolim/fenrir), `llama-server` or Ollama, or 16 hosted providers: GitHub Copilot and OpenAI Codex (ChatGPT plan), both signed in with a code in the browser, Claude (API key or Pro/Max setup-token), GPT, Gemini, OpenRouter, Grok, DeepSeek, Groq, Mistral, Together, Fireworks, Cerebras, Kimi, GLM and any endpoint of your own. `sledge login` signs in right on the handheld and `/model provider/model` switches in the middle of a chat. Native `tool_calls`, Qwen-style `<tool_call>` XML and Muse Glimmer's `<atem:function_calls>` blocks all work, and the model's thinking (`reasoning_content` or `<think>`) is shown apart from its answer.
 - **A coding-agent harness.** Conversations are saved as JSONL and can be resumed, `AGENTS.md` and `SLEDGE.md` instructions go into the system prompt, and the agent finds files with `glob_files`, reads them by line range, edits them, checks `git_status` and `git_diff`, and keeps a `todo_list` checklist that you watch live in the terminal and on the dashboard.
 - **It learns.** The agent saves what it verified (a device quirk, a build step that works) as lessons that every later conversation starts with, turns procedures it worked out into skills, and knows it already runs on the device, so it never tries to reach it with `adb`.
 - **Branches, extensions and packages.** `/branch` forks a conversation at any turn and `/tree` draws the family of branches, executable extensions add your own tools and `pre_tool` / `post_tool` hooks written in any language, and `sledge pkg install` brings skills, prompt templates and extensions from a directory or a git repository. `sledge rpc` serves the same agent over standard input and output, one JSON document per line, for editors and scripts.
@@ -208,8 +208,8 @@ Global options: `--privilege`, `--profile`, `--provider`, `--api-url`, `--model`
 | `/logcat [package]` | errors, crashes and graphics problems |
 | `/model [name, profile or provider/model]` | show or switch the model; `/model openrouter/anthropic/claude-sonnet-4.5` switches provider and model in one go |
 | `/models [provider]` | ask the provider which models it offers (`*` marks the one in use) |
-| `/providers` | the 17 built-in providers with their auth status (`oauth`, `api_key`, `env`, `none`) and endpoint |
-| `/login [provider]` | sign in: GitHub Copilot with a code in the browser, or an API key; no name shows a numbered menu |
+| `/providers` | the 18 built-in providers with their auth status (`oauth`, `api_key`, `env`, `none`) and endpoint |
+| `/login [provider]` | sign in: GitHub Copilot or OpenAI Codex with a code in the browser, or an API key; no name shows a numbered menu |
 | `/logout [provider]` | forget a saved login |
 | `/lessons [workspace\|global\|all]` | the lessons the agent saved |
 | `/reflect [focus]` | ask the agent to review the session and save the lessons and skills worth keeping |
@@ -451,19 +451,20 @@ sledge --profile gpt ask "Why does com.example.game stutter after five minutes?"
 SLEDGE_API_URL=https://example.com/v1 SLEDGE_API_KEY=... SLEDGE_MODEL=my-model sledge chat
 ```
 
-The `copilot`, `claude`, `gpt`, `gemini` and `openrouter` profiles come from the config template that `sledge config init` writes; edit their model names there. `sledge login` is the easier way in: see [Providers and sign-in](#providers-and-sign-in) for all 17 providers (Anthropic uses its Messages API, Gemini its OpenAI-compatible endpoint). HTTPS requests run through `curl`, which Termux provides (`pkg install curl`). Plain `adb shell` usually has no `curl`, so use a local model there, or run Sledge on your computer with `--privilege adb`.
+The `copilot`, `claude`, `gpt`, `gemini` and `openrouter` profiles come from the config template that `sledge config init` writes; edit their model names there. `sledge login` is the easier way in: see [Providers and sign-in](#providers-and-sign-in) for all 18 providers (Anthropic uses its Messages API, Gemini its OpenAI-compatible endpoint). HTTPS requests run through `curl`, which Termux provides (`pkg install curl`). Plain `adb shell` usually has no `curl`, so use a local model there, or run Sledge on your computer with `--privilege adb`.
 
 ## Providers and sign-in
 
-Sledge has 17 built-in providers, and `sledge providers` lists them with how each one is signed in and where requests go. Any name or alias works wherever a provider is expected (`--provider`, `SLEDGE_PROVIDER`, `login`, `/model`).
+Sledge has 18 built-in providers, and `sledge providers` lists them with how each one is signed in and where requests go. Any name or alias works wherever a provider is expected (`--provider`, `SLEDGE_PROVIDER`, `login`, `/model`).
 
 | Provider | Also called | Sign-in | Endpoint |
 | --- | --- | --- | --- |
 | `local` | `fenrir`, `llama`, `llama-server`, `llamacpp`, `llama.cpp` | none | `http://127.0.0.1:8080/v1/chat/completions` |
 | `ollama` | | none | `http://127.0.0.1:11434/v1/chat/completions` |
 | `github-copilot` | `copilot`, `github` | code in the browser, or `GITHUB_COPILOT_TOKEN` | `<endpoints.api>/chat/completions` (`https://api.githubcopilot.com` unless the account says otherwise) |
-| `anthropic` | `claude` | `ANTHROPIC_API_KEY` | `https://api.anthropic.com/v1/messages` |
+| `anthropic` | `claude` | `ANTHROPIC_API_KEY` (an `sk-ant-api...` key or an `sk-ant-oat...` setup-token) | `https://api.anthropic.com/v1/messages` |
 | `openai` | `gpt`, `chatgpt` | `OPENAI_API_KEY` | `https://api.openai.com/v1/chat/completions` |
+| `openai-codex` | `codex`, `chatgpt-oauth` | ChatGPT Plus/Pro/Team code in the browser, or `OPENAI_CODEX_TOKEN` | `https://chatgpt.com/backend-api/codex/responses` (Responses API; default model `gpt-5.3-codex`) |
 | `gemini` | `google` | `GEMINI_API_KEY` | `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions` |
 | `openrouter` | | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1/chat/completions` |
 | `xai` | `grok` | `XAI_API_KEY` | `https://api.x.ai/v1/chat/completions` |
@@ -484,6 +485,8 @@ The hosted ones are reached through `curl` (`pkg install curl` in Termux). Tool 
 ```sh
 sledge login                   # a numbered menu of the providers; [logged in] marks the ones with a saved login
 sledge login github-copilot    # GitHub Copilot: approve a code in the browser
+sledge login openai-codex      # ChatGPT Plus/Pro/Team: approve a code in the browser
+sledge login anthropic         # an sk-ant-api... key, or a Claude Pro/Max sk-ant-oat... setup-token
 sledge login openai            # an API key typed without echo, then an optional default model
 sledge login custom --api-url https://llm.example.com/v1 --model my-model
 sledge logout openai           # forget a login
@@ -503,6 +506,10 @@ Signed in to GitHub Copilot  (saved to ~/.config/sledge/auth.json)
 
 It polls at the interval GitHub names (slowing down by 5 seconds when GitHub says so) until you approve, the code expires, access is denied, or you press Ctrl+C, then exchanges the GitHub token for a Copilot token at once, so a missing Copilot plan shows up while you are signing in. The Copilot token lasts about half an hour: Sledge renews it by itself when it is missing or within 120 seconds of expiring (and once more if Copilot answers a request with 401), and writes the new one back to the file. Requests go to the host the exchange names, with the headers Copilot requires (`Editor-Version`, `Editor-Plugin-Version`, `Copilot-Integration-Id` and `Openai-Intent`). `GITHUB_COPILOT_TOKEN` can hold a GitHub token instead; it is exchanged on its own and never saved.
 
+**OpenAI Codex** (`sledge login openai-codex`, aliases `codex`, `chatgpt-oauth`) signs in with a ChatGPT Plus, Pro or Team subscription through OpenAI's device flow: Sledge asks `auth.openai.com` for a code, prints `Open https://auth.openai.com/codex/device and enter code: ...`, polls until you approve (or Ctrl+C), exchanges the result for an access token and a refresh token, and saves both with the `chatgpt_account_id` read from the token. Requests go to ChatGPT's Responses API (`/backend-api/codex/responses`, streamed, `store: false`) with `Authorization`, `chatgpt-account-id`, `OpenAI-Beta: responses=experimental` and `originator: sledge`. The token is renewed by itself when it is within 120 seconds of expiring (and once more after a 401), and the new tokens are written back to `auth.json` (mode 600). `sledge models openai-codex` lists the models the subscription offers. `OPENAI_CODEX_TOKEN` can hold an access token instead; it is used as it is and not renewed.
+
+**Anthropic subscription tokens.** `sledge login anthropic` takes either an API key (`sk-ant-api...`, sent as `x-api-key`) or a Claude Pro/Max setup-token from `claude setup-token` (`sk-ant-oat...`, saved with `"type": "oauth_anthropic"`). A setup-token is sent as `Authorization: Bearer ...` with `anthropic-beta: oauth-2025-04-20`; the same happens for an `sk-ant-oat...` token in `ANTHROPIC_API_KEY`.
+
 **API-key providers** ask for the key with the terminal's echo turned off, then for a default model (Enter keeps the built-in one, or the one saved earlier; `--model` answers it up front). `custom` also asks for the base URL (or takes `--api-url`), which is completed to `/v1/chat/completions` like any other endpoint, and accepts an empty key for a server without one. The local providers need no sign-in: start their server and use `--provider local` or `--provider ollama`. Ollama needs a model name, and `sledge models ollama` lists the ones you have pulled.
 
 ### Where it is kept
@@ -518,6 +525,14 @@ Logins are saved in `~/.config/sledge/auth.json` (`$XDG_CONFIG_HOME/sledge/auth.
     "copilot_expires_at": 1766400000,
     "api_base": "https://api.githubcopilot.com",
     "default_model": "gpt-4.1"
+  },
+  "openai-codex": {
+    "type": "oauth_codex",
+    "access_token": "eyJ...",
+    "refresh_token": "...",
+    "expires_at": 1766400000,
+    "account_id": "...",
+    "default_model": "gpt-5.3-codex"
   },
   "openai": { "type": "api_key", "api_key": "sk-...", "default_model": "gpt-5" },
   "custom": { "type": "api_key", "api_key": "...", "api_url": "https://llm.example.com/v1" }
@@ -573,6 +588,7 @@ Settings are applied in this order, later ones winning: the config file, the sel
 | `SLEDGE_API_URL` | chat endpoint; a base URL such as `http://127.0.0.1:8080` is completed |
 | `SLEDGE_API_KEY` | API key (otherwise the provider's own variable, such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GROQ_API_KEY`, then the login saved by `sledge login`) |
 | `GITHUB_COPILOT_TOKEN` | a GitHub token for the `github-copilot` provider, exchanged for Copilot tokens (instead of `sledge login github-copilot`) |
+| `OPENAI_CODEX_TOKEN` | a ChatGPT access token for the `openai-codex` provider (instead of `sledge login openai-codex`) |
 | `SLEDGE_AUTH` | credentials file written by `sledge login` (default `~/.config/sledge/auth.json`) |
 | `SLEDGE_MODEL` | model name |
 | `SLEDGE_TOOL_MODE` | `xml`, `native` or `auto` (xml for local servers, native for hosted APIs) |
@@ -608,7 +624,7 @@ scripts/deploy-adb.sh --build --tests       # the same tests on the device
 - `test_parsers`: gfxinfo framestats and SurfaceFlinger latency parsing with percentile and jank math, thermal zones and throttling detection, logcat crash, ANR and graphics error extraction, OpenAI and Anthropic request building, Qwen XML and OpenAI JSON tool-call parsing, config handling and the workspace tools.
 - `test_net`: HTTP client and server, chunked encoding, Server-Sent Events, cancellation and timeouts, subprocesses, and the agent loop end to end against a scripted model server.
 - `test_omp_features`: Muse Glimmer `<atem:function_calls>` parsing (scalars, multi-line strings, JSON arrays and objects, XML entities, damaged and split calls), `reasoning_effort` in config and requests, session JSONL save, load, undo, listing and lookup, `AGENTS.md` discovery and the 16 KiB cap, skills and prompt templates, interrupted tool-call repair on resume, the private-config guard for context files, skills, prompts and `git_diff`, `glob_files`, `read_file` ranges, `git_status` and `git_diff` in a real repository, `todo_list` state transitions, `/compact` and `/undo` on a resumed conversation, session branches (`fork_session`, `/branch` and `/tree` through the agent, the CLI and a live conversation, resuming parent and branch separately), executable extensions (discovery precedence, manifest errors, the stdin and stdout protocol, approvals, timeouts, a `pre_tool` hook blocking a call), packages (install from a directory and a git repository, limits, discovery of skills, prompts and extensions, `pkg list` and `pkg remove`), the private-config guard for extensions and packages, the JSON-RPC server (streamed events, every method, error responses, exit codes, oversized lines), and the agent loop against a scripted model that streams `reasoning_content` and writes Muse-style calls. The tests that drive the CLI run the built `sledge` binary and skip themselves when it is not next to them.
-- `test_omp_features` also covers provider logins and what the agent keeps for itself: the 17-provider catalog with aliases, endpoints and key variables, `/model <provider>/<model>` parsing and switching, `auth.json` round trips (mode 600 in a mode 700 directory, atomic writes, unknown fields kept, unreadable files never overwritten), key resolution (explicit key, environment, saved login), hidden key input on a pseudo-terminal, GitHub Copilot's RFC 8628 device flow against a mock GitHub (`authorization_pending`, `slow_down`, `access_denied`, `expired_token`, Ctrl+C, the token exchange, renewal before expiry and after a 401, the required Copilot headers), model listing for every provider, the private-file guard for `auth.json` in the file tools, `git_diff`, project context, skills, prompts, extensions, packages, sessions and lessons, `sledge login`, `logout`, `providers` and `models` through the built binary, lessons, `manage_skill`, `/reflect`, the on-device system prompt, and the Termux `$PREFIX/bin/sh` shell.
+- `test_omp_features` also covers provider logins and what the agent keeps for itself: the 18-provider catalog with aliases, endpoints and key variables, `/model <provider>/<model>` parsing and switching, `auth.json` round trips (mode 600 in a mode 700 directory, atomic writes, unknown fields kept, unreadable files never overwritten), key resolution (explicit key, environment, saved login), hidden key input on a pseudo-terminal, GitHub Copilot's RFC 8628 device flow against a mock GitHub, OpenAI Codex's device sign-in, token renewal and Responses API stream against a mock OpenAI, Anthropic `sk-ant-oat` bearer tokens versus `x-api-key` (`authorization_pending`, `slow_down`, `access_denied`, `expired_token`, Ctrl+C, the token exchange, renewal before expiry and after a 401, the required Copilot headers), model listing for every provider, the private-file guard for `auth.json` in the file tools, `git_diff`, project context, skills, prompts, extensions, packages, sessions and lessons, `sledge login`, `logout`, `providers` and `models` through the built binary, lessons, `manage_skill`, `/reflect`, the on-device system prompt, and the Termux `$PREFIX/bin/sh` shell.
 
 ## Project layout
 
@@ -617,7 +633,7 @@ src/core/      JSON, HTTP/1.1 client and server, SSE, subprocesses, DeviceShell,
 src/tools/     device_probe, gpu_info, frame_stats, thermal_watch, perfetto_capture,
                logcat_inspect, workspace (files, glob, git, shell, apps), todo, skills, registry (tool schemas),
                extensions (executable tools and hooks), packages (pkg install, list, remove), learn (lessons, manage_skill)
-src/agent/     config (settings, the provider catalog), auth (auth.json, GitHub Copilot sign-in), llm_client, tool_calls,
+src/agent/     config (settings, the provider catalog), auth (auth.json, GitHub Copilot and OpenAI Codex sign-in), llm_client, tool_calls,
                prompts (system prompt, AGENTS.md, lessons), session (JSONL, branches), agent_loop
 src/server/    web_ui (HTTP routes), web_assets (the embedded page) and rpc (headless JSON-RPC)
 src/main.cpp   command line

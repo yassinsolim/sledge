@@ -19,6 +19,7 @@ enum class AuthKind {
     None,          // no sign-in: a model server on this device (local, ollama)
     ApiKey,        // an API key, from the environment or from `sledge login`
     OAuthCopilot,  // GitHub's device sign-in, exchanged for short-lived Copilot tokens (agent/auth.hpp)
+    OAuthCodex,    // OpenAI's device sign-in for ChatGPT Plus/Pro/Team subscriptions, refreshed tokens (agent/auth.hpp)
 };
 
 struct ProviderInfo {
@@ -32,7 +33,7 @@ struct ProviderInfo {
     bool local_server = false;  // a server on this device: XML tool calls and temperature 0.2 by default
 };
 
-// The 17 built-in providers, in the order `sledge login` and `sledge providers` list them.
+// The 18 built-in providers, in the order `sledge login` and `sledge providers` list them.
 const std::vector<ProviderInfo>& provider_catalog();
 // By canonical name or alias, in any case; null when it is none of them.
 const ProviderInfo* find_provider(std::string_view name_or_alias);
@@ -43,6 +44,13 @@ std::string canonical_provider(std::string_view name);
 struct GitHubEndpoints {
     std::string web = "https://github.com";      // device flow: /login/device/code, /login/oauth/access_token
     std::string api = "https://api.github.com";  // token exchange: /copilot_internal/v2/token
+};
+
+// Where the ChatGPT (OpenAI Codex) sign-in talks to. Always OpenAI itself; tests point it at a mock server.
+struct CodexEndpoints {
+    // device flow: /api/accounts/deviceauth/usercode, /api/accounts/deviceauth/token; token exchange and renewal:
+    // /oauth/token; the page the user opens: /codex/device
+    std::string auth = "https://auth.openai.com";
 };
 
 // ---- model settings ----------------------------------------------------------------------------------------
@@ -67,8 +75,13 @@ struct LlmSettings {
     // the developer's own auth.json.
     std::string auth_path;
     GitHubEndpoints github;
+    CodexEndpoints codex;
+    // Anthropic: the key is a Claude subscription token (`sledge login anthropic` saved it as "oauth_anthropic"); sent
+    // as a bearer token. Keys that start with sk-ant-oat are treated the same without this flag.
+    bool anthropic_oauth = false;
 
     bool anthropic() const { return provider == "anthropic"; }
+    bool codex_provider() const { return provider == "openai-codex"; }  // ChatGPT subscription: the Responses API
     bool local_server() const;  // runs on this device (local, ollama)
 };
 

@@ -243,11 +243,12 @@ Agent
 
 Providers
   login [provider] [--api-url URL] [--model NAME]
-                                             sign in: GitHub Copilot (browser code), or an API key for Anthropic, OpenAI,
+                                             sign in: GitHub Copilot or OpenAI Codex (ChatGPT plan; browser code), or an
+                                             API key for Anthropic (sk-ant-api... key or sk-ant-oat... setup-token), OpenAI,
                                              Gemini, OpenRouter, xAI, DeepSeek, Groq, Mistral, Together, Fireworks,
                                              Cerebras, Moonshot, Z.AI or a custom endpoint. No name: pick from a menu
   logout [provider]                          forget a saved login
-  providers [--json]                         the 17 built-in providers: auth (oauth, api_key, env, none) and endpoint
+  providers [--json]                         the 18 built-in providers: auth (oauth, api_key, env, none) and endpoint
   models [provider] [--json]                 ask the provider which models it offers
 
 Other
@@ -263,8 +264,9 @@ Other
 Global options
   --privilege auto|direct|rish|su|adb        how device commands run (SLEDGE_PRIVILEGE)
   --profile NAME                             named model profile from the config (SLEDGE_PROFILE)
-  --provider NAME                            local, ollama, github-copilot, anthropic, openai, gemini, openrouter, xai,
-                                             deepseek, groq, mistral, together, fireworks, cerebras, moonshot, zai or custom
+  --provider NAME                            local, ollama, github-copilot, anthropic, openai, openai-codex, gemini,
+                                             openrouter, xai, deepseek, groq, mistral, together, fireworks, cerebras,
+                                             moonshot, zai or custom
                                              (SLEDGE_PROVIDER; `sledge providers` lists them)
   --api-url URL  --model NAME                model endpoint (SLEDGE_API_URL, SLEDGE_MODEL; key: SLEDGE_API_KEY)
   --tool-mode auto|native|xml                tool calling format (SLEDGE_TOOL_MODE)
@@ -790,22 +792,36 @@ LoginOutcome run_login(const std::string& auth_path, const std::string& requeste
         return true;
     };
 
-    if (info->auth == AuthKind::OAuthCopilot) {
-        CopilotLoginOptions opt;
-        opt.cancel = &g_interrupted;
-        opt.on_code = [](const DeviceCode& dc) {
+    if (info->auth == AuthKind::OAuthCopilot || info->auth == AuthKind::OAuthCodex) {
+        const auto show_code = [](const DeviceCode& dc) {
             print("Open " + term::bold(dc.verification_uri) + " and enter code: " + term::bold(dc.user_code) + "\n");
             print(term::dim("Waiting for you to approve it in the browser (Ctrl+C cancels)...") + "\n");
         };
-        const CopilotLoginResult r = copilot_device_login(auth_path, opt);
-        if (r.cancelled) return stop();
-        if (!r.ok) return login_failed(out, r.error);
+        bool signed_in = false, login_cancelled = false;
+        std::string login_error;
+        StoredCredential login;
+        if (info->auth == AuthKind::OAuthCopilot) {
+            CopilotLoginOptions opt;
+            opt.cancel = &g_interrupted;
+            opt.on_code = show_code;
+            CopilotLoginResult r = copilot_device_login(auth_path, opt);
+            signed_in = r.ok, login_cancelled = r.cancelled, login_error = std::move(r.error), login = std::move(r.credential);
+        } else {
+            CodexLoginOptions opt;
+            opt.cancel = &g_interrupted;
+            opt.on_code = show_code;
+            CodexLoginResult r = codex_device_login(auth_path, opt);
+            signed_in = r.ok, login_cancelled = r.cancelled, login_error = std::move(r.error), login = std::move(r.credential);
+        }
+        if (login_cancelled) return stop();
+        if (!signed_in) return login_failed(out, login_error);
         print(term::green("Signed in to " + info->display) + term::dim("  (saved to " + auth_path + ")") + "\n");
         // The device sign-in saved the tokens; a default model is a second, optional write.
-        cred = r.credential;
+        const std::string saved_model = login.default_model;
+        cred = login;
         if (!model_flag.empty()) cred.default_model = model_flag;
         if (!ask_model()) return stop();
-        if (cred.default_model != r.credential.default_model) {
+        if (cred.default_model != saved_model) {
             std::string err;
             if (!save_credential(auth_path, cred, &err)) return login_failed(out, "the default model was not saved: " + err);
         }
@@ -830,16 +846,19 @@ LoginOutcome run_login(const std::string& auth_path, const std::string& requeste
             return login_failed(out, "custom needs a base URL that starts with http:// or https://");
         }
     }
-    auto key = ask("API key for " + info->display + (info->name == "custom" ? " (Enter for none)" : "") + ", input hidden: ", true,
-                   &cancelled);
+    const std::string key_hint = info->name == "custom" ? " (Enter for none)"
+                                 : info->name == "anthropic" ? " (an sk-ant-api... key, or a Claude Pro/Max sk-ant-oat... setup-token)"
+                                                             : "";
+    auto key = ask("API key for " + info->display + key_hint + ", input hidden: ", true, &cancelled);
     if (cancelled) return stop();
     cred.api_key = key ? *key : std::string();
     if (cred.api_key.find_first_of(" \t\r\n") != std::string::npos) return login_failed(out, "an API key has no spaces; nothing was saved");
     if (cred.api_key.empty() && info->name != "custom") return login_failed(out, "no key entered; nothing was saved");
+    if (info->name == "anthropic" && cred.api_key.rfind("sk-ant-oat", 0) == 0) cred.type = "oauth_anthropic";
     if (!ask_model()) return stop();
     std::string err;
     if (!save_credential(auth_path, cred, &err)) return login_failed(out, err);
-    print(term::green("Saved the " + info->display + " key") + term::dim("  (" + auth_path + ", mode 600)") + "\n");
+    print(term::green(std::string("Saved the ") + info->display + (cred.type == "oauth_anthropic" ? " setup-token" : " key")) + term::dim("  (" + auth_path + ", mode 600)") + "\n");
     out.ok = true;
     return out;
 }
@@ -1235,8 +1254,8 @@ bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, Term
               "/logcat [pkg]          errors, crashes and graphics problems\n"
               "/model [spec]          show or switch the model: a name, a profile, or <provider>/<model>\n"
               "/models [provider]     ask the provider which models it offers\n"
-              "/providers             the 17 built-in providers with auth status and endpoint\n"
-              "/login [provider]      sign in (GitHub Copilot in the browser, or an API key); no name shows a menu\n"
+              "/providers             the 18 built-in providers with auth status and endpoint\n"
+              "/login [provider]      sign in (GitHub Copilot or OpenAI Codex in the browser, or an API key); no name shows a menu\n"
               "/logout [provider]     forget a saved login\n"
               "/lessons [scope]       lessons the agent saved (workspace, global or all)\n"
               "/reflect [focus]       ask the agent to review this session and save lessons and skills\n"

@@ -12,6 +12,8 @@ namespace {
 
 // The Copilot endpoint is only the fallback: the token exchange names the host for the account.
 constexpr const char* kCopilotChatUrl = "https://api.githubcopilot.com/chat/completions";
+// ChatGPT's Responses endpoint for subscription logins: not a chat-completions URL, so it is used exactly as written.
+constexpr const char* kCodexResponsesUrl = "https://chatgpt.com/backend-api/codex/responses";
 
 std::vector<ProviderInfo> build_catalog() {
     std::vector<ProviderInfo> c;
@@ -37,6 +39,8 @@ std::vector<ProviderInfo> build_catalog() {
         "claude-sonnet-4-5", AuthKind::ApiKey);
     add("openai", "OpenAI", {"gpt", "chatgpt"}, "https://api.openai.com/v1/chat/completions", "OPENAI_API_KEY",
         "gpt-5-mini", AuthKind::ApiKey);
+    add("openai-codex", "OpenAI Codex (ChatGPT subscription)", {"codex", "chatgpt-oauth"}, kCodexResponsesUrl,
+        "OPENAI_CODEX_TOKEN", "gpt-5.3-codex", AuthKind::OAuthCodex);
     add("gemini", "Google Gemini", {"google"},
         "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "GEMINI_API_KEY",
         "gemini-2.5-flash", AuthKind::ApiKey);
@@ -158,6 +162,7 @@ std::string infer_provider(std::string_view url) {
         {"githubcopilot.com", "github-copilot"},
         {"anthropic.com", "anthropic"},
         {"openrouter.ai", "openrouter"},
+        {"chatgpt.com/backend-api/codex", "openai-codex"},
         {"api.openai.com", "openai"},
         {"generativelanguage.googleapis.com", "gemini"},
         {"api.x.ai", "xai"},

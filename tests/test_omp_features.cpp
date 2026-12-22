@@ -1,7 +1,7 @@
 // Agent harness features: Muse Glimmer tool calls and reasoning, persistent sessions, project context
 // (AGENTS.md / SLEDGE.md), glob_files, todo_list, read_file ranges, the git tools, the /compact and /undo history
 // operations, session branches (/branch, /tree), executable extensions, packages and the headless JSON-RPC mode;
-// provider logins (the 17-provider catalog, auth.json, GitHub Copilot's device sign-in and token renewal, model
+// provider logins (the 18-provider catalog, auth.json, GitHub Copilot's device sign-in and token renewal, model
 // listing, /model <provider>/<model>, the Termux shell) and what the agent keeps for itself (lessons, skills).
 // The agent-loop tests run against a scripted local model server and a mock GitHub; the CLI tests run the built
 // `sledge` binary.
@@ -4787,7 +4787,7 @@ TEST(shell_resolution_prefers_the_termux_prefix_shell) {
     }
 }
 
-TEST(provider_catalog_has_the_17_providers_with_endpoints_aliases_and_key_variables) {
+TEST(provider_catalog_has_the_18_providers_with_endpoints_aliases_and_key_variables) {
     NoProviderKeys clean;
     struct Expected {
         const char* name;
@@ -4802,6 +4802,7 @@ TEST(provider_catalog_has_the_17_providers_with_endpoints_aliases_and_key_variab
         {"github-copilot", {"copilot", "github"}, "https://api.githubcopilot.com/chat/completions", "GITHUB_COPILOT_TOKEN", AuthKind::OAuthCopilot},
         {"anthropic", {"claude"}, "https://api.anthropic.com/v1/messages", "ANTHROPIC_API_KEY", AuthKind::ApiKey},
         {"openai", {"gpt", "chatgpt"}, "https://api.openai.com/v1/chat/completions", "OPENAI_API_KEY", AuthKind::ApiKey},
+        {"openai-codex", {"codex", "chatgpt-oauth"}, "https://chatgpt.com/backend-api/codex/responses", "OPENAI_CODEX_TOKEN", AuthKind::OAuthCodex},
         {"gemini", {"google"}, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "GEMINI_API_KEY", AuthKind::ApiKey},
         {"openrouter", {}, "https://openrouter.ai/api/v1/chat/completions", "OPENROUTER_API_KEY", AuthKind::ApiKey},
         {"xai", {"grok"}, "https://api.x.ai/v1/chat/completions", "XAI_API_KEY", AuthKind::ApiKey},
@@ -4817,7 +4818,7 @@ TEST(provider_catalog_has_the_17_providers_with_endpoints_aliases_and_key_variab
     };
     const std::vector<ProviderInfo>& catalog = provider_catalog();
     REQUIRE(catalog.size() == expected.size());
-    CHECK_EQ(catalog.size(), size_t(17));
+    CHECK_EQ(catalog.size(), size_t(18));
     for (size_t i = 0; i < expected.size(); ++i) {
         const Expected& e = expected[i];
         const ProviderInfo& p = catalog[i];
@@ -5225,7 +5226,7 @@ TEST(provider_statuses_report_oauth_api_key_env_and_none) {
     const ScopedEnv groq_env("GROQ_API_KEY", "gsk-env");
 
     const std::vector<ProviderStatus> statuses = provider_statuses(path);
-    REQUIRE(statuses.size() == 17);
+    REQUIRE(statuses.size() == 18);
     const auto find = [&](const char* name) -> const ProviderStatus& {
         for (const ProviderStatus& st : statuses) {
             if (st.info->name == name) return st;
@@ -5256,7 +5257,7 @@ TEST(provider_statuses_report_oauth_api_key_env_and_none) {
 
     // Without a file only the environment counts.
     const std::vector<ProviderStatus> bare = provider_statuses(std::string());
-    REQUIRE(bare.size() == 17);
+    REQUIRE(bare.size() == 18);
     for (const ProviderStatus& st : bare) {
         const bool env = st.info->name == "anthropic" || st.info->name == "groq";
         CHECK_EQ(st.auth, env ? std::string("env") : std::string("none"));
@@ -5900,6 +5901,739 @@ TEST(copilot_chat_sends_the_required_headers_and_renews_a_rejected_token) {
     CHECK_EQ(gh.seen(gh.chat_requests).size(), size_t(5));
 }
 
+// ---- OpenAI Codex (ChatGPT subscription): device sign-in, token renewal and the Responses API against a mock OpenAI ----------
+
+namespace {
+
+std::string base64url_encode(std::string_view in) {
+    static const char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    std::string out;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (const char ch : in) {
+        acc = (acc << 8) | static_cast<unsigned char>(ch);
+        bits += 8;
+        while (bits >= 6) {
+            bits -= 6;
+            out.push_back(kAlphabet[(acc >> bits) & 63]);
+        }
+    }
+    if (bits > 0) out.push_back(kAlphabet[(acc << (6 - bits)) & 63]);
+    return out;  // no padding
+}
+
+// An unsigned JWT whose payload carries the ChatGPT account id and an expiry.
+std::string fake_jwt(const std::string& account_id, int64_t exp, const std::string& tag = std::string()) {
+    json::Value claims = json::obj({{"exp", exp}, {"tag", tag}});
+    if (!account_id.empty()) claims.set("https://api.openai.com/auth", json::obj({{"chatgpt_account_id", account_id}}));
+    return base64url_encode(R"({"alg":"none","typ":"JWT"})") + "." + base64url_encode(claims.dump()) + ".sig";
+}
+
+StoredCredential codex_login(const std::string& access, const std::string& refresh, int64_t expires_at,
+                             const std::string& account = std::string(), const std::string& model = std::string()) {
+    StoredCredential c;
+    c.provider = "openai-codex";
+    c.type = "oauth_codex";
+    c.access_token = access;
+    c.refresh_token = refresh;
+    c.expires_at = expires_at;
+    c.account_id = account;
+    c.default_model = model;
+    return c;
+}
+
+// A loopback stand-in for OpenAI: the device sign-in, the token endpoint, and the ChatGPT backend's Responses and models
+// endpoints (the tests point api_url at /codex/responses).
+struct MockCodex {
+    TestServer ts;
+    std::mutex mu;
+    std::vector<http::Request> usercode_requests, poll_requests, token_requests, response_requests, model_requests;
+
+    int pending_polls = 2;       // polls answered 403, then 404, then (when 1 is left) 404 again before approval
+    int usercode_status = 200;
+    int token_status = 200;      // /oauth/token
+    int reject_next_responses = 0;  // that many Responses requests get a 401
+    int64_t token_lifetime_sec = 3600;
+    bool send_refresh_token = true;
+    std::string account_id = "acct-123";
+    std::vector<std::function<void(http::ResponseWriter&)>> replies;  // per Responses request; the last repeats
+    std::string models_body = R"({"models":[]})";
+
+    template <typename F>
+    void configure(F&& change) {
+        std::lock_guard<std::mutex> lock(mu);
+        change();
+    }
+    std::string base() const { return ts.url(""); }
+    CodexEndpoints endpoints() const {
+        CodexEndpoints e;
+        e.auth = base();
+        return e;
+    }
+    std::vector<http::Request> seen(const std::vector<http::Request>& list) {
+        std::lock_guard<std::mutex> lock(mu);
+        return list;
+    }
+
+    bool start() {
+        ts.server.route("POST", "/api/accounts/deviceauth/usercode", [this](const http::Request& req, http::ResponseWriter& w) {
+            int status;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                usercode_requests.push_back(req);
+                status = usercode_status;
+            }
+            if (status != 200) {
+                w.send_json(status, R"({"error":"temporarily_unavailable"})");
+                return;
+            }
+            w.send_json(200, R"({"device_auth_id":"dev-auth-1","user_code":"WXYZ-12345","interval":"1"})");
+        });
+        ts.server.route("POST", "/api/accounts/deviceauth/token", [this](const http::Request& req, http::ResponseWriter& w) {
+            size_t n;
+            int pending;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                n = poll_requests.size();
+                poll_requests.push_back(req);
+                pending = pending_polls;
+            }
+            if (static_cast<int>(n) < pending) {
+                w.send_json(n % 2 == 0 ? 403 : 404, R"({"error":{"message":"Device authorization is unknown","code":"deviceauth_authorization_unknown"}})");
+                return;
+            }
+            w.send_json(200, R"({"authorization_code":"auth-code-1","code_challenge":"ch","code_verifier":"verifier-1"})");
+        });
+        ts.server.route("POST", "/oauth/token", [this](const http::Request& req, http::ResponseWriter& w) {
+            int status;
+            std::string body;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                token_requests.push_back(req);
+                status = token_status;
+                const size_t n = token_requests.size();
+                const int64_t now = wall_ms() / 1000;
+                json::Value v = json::obj({{"access_token", fake_jwt(account_id, now + token_lifetime_sec, "access-" + std::to_string(n))},
+                                           {"id_token", fake_jwt(account_id, now + token_lifetime_sec, "id")},
+                                           {"expires_in", token_lifetime_sec}});
+                if (send_refresh_token) v.set("refresh_token", "refresh-" + std::to_string(n));
+                body = status == 200 ? v.dump() : R"({"error":"invalid_grant","error_description":"refresh token reused"})";
+            }
+            w.send(status, "application/json", body);
+        });
+        ts.server.route("POST", "/codex/responses", [this](const http::Request& req, http::ResponseWriter& w) {
+            std::function<void(http::ResponseWriter&)> reply;
+            bool reject = false;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                const size_t n = response_requests.size();
+                response_requests.push_back(req);
+                if (reject_next_responses > 0) {
+                    --reject_next_responses;
+                    reject = true;
+                } else if (!replies.empty()) {
+                    reply = replies[std::min(n, replies.size() - 1)];
+                }
+            }
+            if (reject) {
+                w.send_json(401, R"({"error":{"message":"Your authentication token has expired","code":"token_expired"}})");
+                return;
+            }
+            if (reply) {
+                reply(w);
+            } else {
+                text_reply_responses("Hello from ChatGPT.")(w);
+            }
+        });
+        ts.server.route("GET", "/codex/models", [this](const http::Request& req, http::ResponseWriter& w) {
+            std::string body;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                model_requests.push_back(req);
+                body = models_body;
+            }
+            w.send_json(200, body);
+        });
+        return ts.start();
+    }
+
+    // A Responses API stream that says `text` and completes.
+    static std::function<void(http::ResponseWriter&)> text_reply_responses(const std::string& text) {
+        return [text](http::ResponseWriter& w) {
+            w.begin_stream(200, "text/event-stream");
+            w.write_chunk(sse(json::obj({{"type", "response.created"}, {"response", json::obj({{"status", "in_progress"}})}})));
+            w.write_chunk(sse(json::obj({{"type", "response.output_text.delta"}, {"delta", text}})));
+            w.write_chunk(sse(json::obj({{"type", "response.completed"},
+                                         {"response", json::obj({{"status", "completed"},
+                                                                 {"usage", json::obj({{"input_tokens", 7}, {"output_tokens", 3}})}})}})));
+            w.end_stream();
+        };
+    }
+};
+
+// Settings for the openai-codex provider that talk to `mock` instead of OpenAI.
+LlmSettings codex_settings(MockCodex& mock, const std::string& auth_path) {
+    LlmSettings s = provider_settings("openai-codex", auth_path);
+    s.api_url = mock.base() + "/codex/responses";
+    s.codex = mock.endpoints();
+    return s;
+}
+
+}  // namespace
+
+TEST(codex_account_id_is_read_from_the_jwt_payload) {
+    CHECK_EQ(decode_codex_account_id(fake_jwt("acct-9", 4102444800)), std::string("acct-9"));
+    // Padding, '+' and '/' spellings are all base64url to the decoder; odd lengths work too.
+    CHECK_EQ(decode_codex_account_id(fake_jwt("a", 4102444800)), std::string("a"));
+    CHECK_EQ(decode_codex_account_id(fake_jwt("acct-é-ü", 4102444800)), std::string("acct-é-ü"));
+    CHECK_EQ(decode_codex_account_id(fake_jwt("", 4102444800)), std::string());  // no auth claim
+    CHECK_EQ(decode_codex_account_id("not-a-jwt"), std::string());
+    CHECK_EQ(decode_codex_account_id("a.b"), std::string());
+    CHECK_EQ(decode_codex_account_id("a.!!!.c"), std::string());
+    CHECK_EQ(decode_codex_account_id(""), std::string());
+    CHECK_EQ(decode_codex_account_id(base64url_encode("{}") + "." + base64url_encode("[1]") + ".x"), std::string());
+}
+
+TEST(codex_device_flow_polls_through_403_404_exchanges_the_code_and_saves_the_tokens) {
+    NoProviderKeys clean;
+    Scratch home("codex-login");
+    const std::string path = home.sub(".config/sledge/auth.json");
+    MockCodex mock;
+    REQUIRE(mock.start());
+    std::string err;
+    REQUIRE(save_credential(path, api_key_login("openai", "sk-keep"), &err));
+    REQUIRE(save_credential(path, codex_login("old", "old-refresh", 1, "old-acct", "gpt-5.2-codex"), &err));
+
+    CodexLoginOptions opt;
+    opt.codex = mock.endpoints();
+    DeviceCode shown;
+    std::vector<int64_t> waits;
+    opt.on_code = [&](const DeviceCode& dc) { shown = dc; };
+    opt.wait = [&](int64_t ms) {
+        waits.push_back(ms);
+        return true;
+    };
+    const int64_t before = wall_ms() / 1000;
+    const CodexLoginResult r = codex_device_login(path, opt);
+    CHECK(r.ok);
+    CHECK(!r.cancelled);
+    CHECK(r.error.empty());
+    CHECK_EQ(shown.user_code, std::string("WXYZ-12345"));
+    CHECK_EQ(shown.device_code, std::string("dev-auth-1"));
+    CHECK_EQ(shown.verification_uri, mock.base() + "/codex/device");
+    CHECK_EQ(shown.interval, 1);
+    CHECK_EQ(waits.size(), size_t(3));  // 403, 404, then approved
+    for (const int64_t w : waits) CHECK_EQ(w, int64_t(1000));
+
+    // 1. usercode: {"client_id"}
+    const auto usercode = mock.seen(mock.usercode_requests);
+    REQUIRE(usercode.size() == 1);
+    CHECK(contains(usercode[0].header("Content-Type"), "application/json"));
+    const auto usercode_body = json::parse(usercode[0].body);
+    REQUIRE(usercode_body.has_value());
+    CHECK_EQ((*usercode_body)["client_id"].as_string(), std::string("app_EMoamEEZ73f0CkXaXp7hrann"));
+    // 2. poll: {"device_auth_id", "user_code"}, three times
+    const auto polls = mock.seen(mock.poll_requests);
+    REQUIRE(polls.size() == 3);
+    const auto poll_body = json::parse(polls[2].body);
+    REQUIRE(poll_body.has_value());
+    CHECK_EQ((*poll_body)["device_auth_id"].as_string(), std::string("dev-auth-1"));
+    CHECK_EQ((*poll_body)["user_code"].as_string(), std::string("WXYZ-12345"));
+    // 3. exchange: a form with the authorization code and the verifier
+    const auto tokens = mock.seen(mock.token_requests);
+    REQUIRE(tokens.size() == 1);
+    CHECK(contains(tokens[0].header("Content-Type"), "application/x-www-form-urlencoded"));
+    const auto form = http::parse_query(tokens[0].body);
+    CHECK_EQ(form.at("grant_type"), std::string("authorization_code"));
+    CHECK_EQ(form.at("client_id"), std::string("app_EMoamEEZ73f0CkXaXp7hrann"));
+    CHECK_EQ(form.at("code"), std::string("auth-code-1"));
+    CHECK_EQ(form.at("code_verifier"), std::string("verifier-1"));
+    CHECK_EQ(form.at("redirect_uri"), std::string("https://auth.openai.com/deviceauth/callback"));
+
+    // The tokens and the account id (from the JWT) are saved; the model the user chose and other logins stay.
+    CHECK_EQ(r.credential.account_id, std::string("acct-123"));
+    CHECK_EQ(decode_codex_account_id(r.credential.access_token), std::string("acct-123"));
+    CHECK_EQ(r.credential.refresh_token, std::string("refresh-1"));
+    CHECK(r.credential.expires_at >= before + 3500 && r.credential.expires_at <= before + 3700);
+    const auto saved = load_credential(path, "chatgpt-oauth");  // an alias finds it
+    REQUIRE(saved.has_value());
+    CHECK(saved->codex());
+    CHECK_EQ(saved->access_token, r.credential.access_token);
+    CHECK_EQ(saved->refresh_token, std::string("refresh-1"));
+    CHECK_EQ(saved->account_id, std::string("acct-123"));
+    CHECK_EQ(saved->default_model, std::string("gpt-5.2-codex"));
+    CHECK_EQ(load_credential(path, "openai")->api_key, std::string("sk-keep"));
+    CHECK_EQ(perm_bits(path), 0600u);
+    const json::Value file = read_json_file(path);
+    CHECK_EQ(file["openai-codex"]["type"].as_string(), std::string("oauth_codex"));
+    CHECK(!file["openai-codex"].contains("api_key"));
+
+    // The sign-in shows in provider_statuses as oauth, at the built-in endpoint.
+    for (const ProviderStatus& st : provider_statuses(path)) {
+        if (st.info->name != "openai-codex") continue;
+        CHECK_EQ(st.auth, std::string("oauth"));
+        CHECK(st.stored);
+        CHECK_EQ(st.endpoint, std::string("https://chatgpt.com/backend-api/codex/responses"));
+        CHECK_EQ(st.model, std::string("gpt-5.2-codex"));
+    }
+}
+
+TEST(codex_device_flow_prints_where_to_go_and_reports_every_way_it_can_end) {
+    NoProviderKeys clean;
+    Scratch home("codex-login-ends");
+    const std::string path = home.sub("auth.json");
+    MockCodex mock;
+    mock.pending_polls = 0;
+    REQUIRE(mock.start());
+
+    CodexLoginOptions opt;
+    opt.codex = mock.endpoints();
+    opt.wait = [](int64_t) { return true; };
+    CodexLoginResult r;
+    const std::string printed = capture_stdout([&] { r = codex_device_login(path, opt); });
+    CHECK(r.ok);
+    CHECK_EQ(printed, "Open " + mock.base() + "/codex/device and enter code: WXYZ-12345\n");
+
+    // Ctrl+C while waiting.
+    CodexLoginOptions cancelled_opt = opt;
+    cancelled_opt.on_code = [](const DeviceCode&) {};
+    cancelled_opt.wait = [](int64_t) { return false; };
+    r = codex_device_login(home.sub("cancelled.json"), cancelled_opt);
+    CHECK(!r.ok);
+    CHECK(r.cancelled);
+    CHECK(!path_exists(home.sub("cancelled.json")));
+    std::atomic<bool> flag{true};
+    cancelled_opt.wait = {};
+    cancelled_opt.cancel = &flag;
+    r = codex_device_login(home.sub("cancelled.json"), cancelled_opt);
+    CHECK(r.cancelled);
+
+    // The code is never approved: the 15 minutes run out.
+    mock.configure([&] { mock.pending_polls = 1 << 30; });
+    int polls = 0;
+    CodexLoginOptions never = opt;
+    never.on_code = [](const DeviceCode&) {};
+    never.wait = [&](int64_t) {
+        ++polls;
+        return true;
+    };
+    r = codex_device_login(home.sub("never.json"), never);
+    CHECK(!r.ok);
+    CHECK(contains(r.error, "expired"));
+    CHECK_EQ(polls, 900);
+    CHECK(!path_exists(home.sub("never.json")));
+
+    // OpenAI refuses to hand out a code.
+    mock.configure([&] { mock.usercode_status = 503; });
+    r = codex_device_login(home.sub("refused.json"), opt);
+    CHECK(!r.ok);
+    CHECK(contains(r.error, "did not hand out a sign-in code"));
+    CHECK_EQ(r.http_status, 503);
+    mock.configure([&] { mock.usercode_status = 200; mock.pending_polls = 0; });
+
+    // The exchange is refused, or leaves out the refresh token.
+    mock.configure([&] { mock.token_status = 400; });
+    r = codex_device_login(home.sub("exchange.json"), opt);
+    CHECK(!r.ok);
+    CHECK(contains(r.error, "refused to exchange the sign-in code"));
+    CHECK(contains(r.error, "refresh token reused"));
+    mock.configure([&] { mock.token_status = 200; mock.send_refresh_token = false; });
+    r = codex_device_login(home.sub("exchange.json"), opt);
+    CHECK(!r.ok);
+    CHECK(contains(r.error, "without a refresh token"));
+    CHECK(!path_exists(home.sub("exchange.json")));
+}
+
+TEST(codex_chat_streams_reasoning_text_and_tool_calls_from_the_responses_api) {
+    NoProviderKeys clean;
+    Scratch home("codex-chat");
+    const std::string path = home.sub("auth.json");
+    MockCodex mock;
+    mock.replies.push_back([](http::ResponseWriter& w) {
+        w.begin_stream(200, "text/event-stream");
+        w.write_chunk(sse(json::obj({{"type", "response.created"}, {"response", json::obj({{"status", "in_progress"}})}})));
+        w.write_chunk(sse(json::obj({{"type", "response.reasoning_summary_text.delta"}, {"delta", "Look at "}})));
+        w.write_chunk(sse(json::obj({{"type", "response.reasoning_summary_text.delta"}, {"delta", "the tree."}})));
+        w.write_chunk(sse(json::obj({{"type", "response.output_text.delta"}, {"delta", "Searching"}})));
+        w.write_chunk(sse(json::obj({{"type", "response.output_text.delta"}, {"delta", " now."}})));
+        w.write_chunk(sse(json::obj({{"type", "response.output_item.added"},
+                                     {"output_index", 2},
+                                     {"item", json::obj({{"type", "function_call"}, {"id", "fc_1"}, {"call_id", "call_abc"},
+                                                         {"name", "glob_files"}, {"arguments", ""}})}})));
+        w.write_chunk(sse(json::obj({{"type", "response.function_call_arguments.delta"}, {"item_id", "fc_1"}, {"output_index", 2},
+                                     {"delta", "{\"pattern\":"}})));
+        w.write_chunk(sse(json::obj({{"type", "response.function_call_arguments.delta"}, {"item_id", "fc_1"}, {"output_index", 2},
+                                     {"delta", "\"src/*.cpp\"}"}})));
+        w.write_chunk(sse(json::obj({{"type", "response.function_call_arguments.done"}, {"item_id", "fc_1"}, {"output_index", 2},
+                                     {"arguments", "{\"pattern\":\"src/*.cpp\"}"}})));
+        w.write_chunk(sse(json::obj({{"type", "response.completed"},
+                                     {"response", json::obj({{"status", "completed"},
+                                                             {"usage", json::obj({{"input_tokens", 120}, {"output_tokens", 34}})}})}})));
+        w.end_stream();
+    });
+    REQUIRE(mock.start());
+    std::string err;
+    const int64_t now = wall_ms() / 1000;
+    REQUIRE(save_credential(path, codex_login("tok-live", "refresh-live", now + 3600, "acct-live"), &err));
+    LlmSettings s = codex_settings(mock, path);
+    s.reasoning_effort = "high";
+    CHECK_EQ(s.model, std::string("gpt-5.3-codex"));
+    CHECK_EQ(s.tool_mode, std::string("native"));
+    const ag::LlmClient client(s);
+
+    std::vector<ag::Message> msgs;
+    ag::Message system;
+    system.role = ag::Role::System;
+    system.content = "You are terse.";
+    msgs.push_back(system);
+    msgs.push_back(user_msg("Find the sources"));
+    msgs.push_back(assistant_msg("Looking.", "", {make_call("call_prev", "glob_files", json::obj({{"pattern", "*.md"}}))}));
+    msgs.push_back(tool_msg("call_prev", "glob_files", "README.md", "1 file"));
+    msgs.push_back(user_msg("Now the C++ ones"));
+    const json::Value tools = json::arr({json::obj(
+        {{"type", "function"},
+         {"function", json::obj({{"name", "glob_files"},
+                                 {"description", "Find files"},
+                                 {"parameters", json::obj({{"type", "object"}, {"properties", json::obj({{"pattern", json::obj({{"type", "string"}})}})}})}})}})});
+
+    std::string content, reasoning;
+    ag::StreamSink sink;
+    sink.on_content = [&](std::string_view t) { content += std::string(t); };
+    sink.on_reasoning = [&](std::string_view t) { reasoning += std::string(t); };
+    const ag::ChatResult r = client.chat(msgs, tools, &sink, nullptr);
+    CHECK(r.error.empty());
+    CHECK_EQ(r.content, std::string("Searching now."));
+    CHECK_EQ(content, std::string("Searching now."));
+    CHECK_EQ(r.reasoning, std::string("Look at the tree."));
+    CHECK_EQ(reasoning, std::string("Look at the tree."));
+    CHECK_EQ(r.finish_reason, std::string("tool_calls"));
+    CHECK_EQ(r.prompt_tokens, int64_t(120));
+    CHECK_EQ(r.completion_tokens, int64_t(34));
+    REQUIRE(r.tool_calls.size() == 1);
+    CHECK_EQ(r.tool_calls[0].id, std::string("call_abc"));
+    CHECK_EQ(r.tool_calls[0].name, std::string("glob_files"));
+    CHECK(r.tool_calls[0].error.empty());
+    CHECK_EQ(r.tool_calls[0].arguments["pattern"].as_string(), std::string("src/*.cpp"));
+
+    const auto reqs = mock.seen(mock.response_requests);
+    REQUIRE(reqs.size() == 1);
+    CHECK_EQ(reqs[0].path, std::string("/codex/responses"));
+    CHECK_EQ(reqs[0].header("Authorization"), std::string("Bearer tok-live"));
+    CHECK_EQ(reqs[0].header("chatgpt-account-id"), std::string("acct-live"));
+    CHECK_EQ(reqs[0].header("OpenAI-Beta"), std::string("responses=experimental"));
+    CHECK_EQ(reqs[0].header("originator"), std::string("sledge"));
+    CHECK_EQ(reqs[0].header("Accept"), std::string("text/event-stream"));
+    CHECK(contains(reqs[0].header("Content-Type"), "application/json"));
+    const auto body = json::parse(reqs[0].body);
+    REQUIRE(body.has_value());
+    CHECK_EQ((*body)["model"].as_string(), std::string("gpt-5.3-codex"));
+    CHECK_EQ((*body)["instructions"].as_string(), std::string("You are terse."));
+    CHECK(!(*body)["store"].as_bool(true));
+    CHECK((*body)["stream"].as_bool());
+    CHECK_EQ((*body)["reasoning"]["effort"].as_string(), std::string("high"));
+    CHECK(!body->contains("messages"));
+    CHECK(!body->contains("max_tokens"));
+    const json::Value& input = (*body)["input"];
+    REQUIRE(input.size() == 5);
+    CHECK_EQ(input[0]["type"].as_string(), std::string("message"));
+    CHECK_EQ(input[0]["role"].as_string(), std::string("user"));
+    CHECK_EQ(input[0]["content"][0]["type"].as_string(), std::string("input_text"));
+    CHECK_EQ(input[0]["content"][0]["text"].as_string(), std::string("Find the sources"));
+    CHECK_EQ(input[1]["role"].as_string(), std::string("assistant"));
+    CHECK_EQ(input[1]["content"][0]["type"].as_string(), std::string("output_text"));
+    CHECK_EQ(input[1]["content"][0]["text"].as_string(), std::string("Looking."));
+    CHECK_EQ(input[2]["type"].as_string(), std::string("function_call"));
+    CHECK_EQ(input[2]["call_id"].as_string(), std::string("call_prev"));
+    CHECK_EQ(input[2]["name"].as_string(), std::string("glob_files"));
+    CHECK_EQ(input[2]["arguments"].as_string(), std::string(R"({"pattern":"*.md"})"));
+    CHECK_EQ(input[3]["type"].as_string(), std::string("function_call_output"));
+    CHECK_EQ(input[3]["call_id"].as_string(), std::string("call_prev"));
+    CHECK_EQ(input[3]["output"].as_string(), std::string("README.md"));
+    CHECK_EQ(input[4]["content"][0]["text"].as_string(), std::string("Now the C++ ones"));
+    const json::Value& sent_tools = (*body)["tools"];
+    REQUIRE(sent_tools.size() == 1);
+    CHECK_EQ(sent_tools[0]["type"].as_string(), std::string("function"));
+    CHECK_EQ(sent_tools[0]["name"].as_string(), std::string("glob_files"));
+    CHECK_EQ(sent_tools[0]["description"].as_string(), std::string("Find files"));
+    CHECK_EQ(sent_tools[0]["parameters"]["type"].as_string(), std::string("object"));
+    CHECK(!sent_tools[0].contains("function"));
+
+    // Without tools the field is left out, and a plain answer finishes with "stop".
+    mock.configure([&] { mock.replies = {MockCodex::text_reply_responses("Just text.")}; });
+    const ag::ChatResult plain = client.chat({user_msg("hi")}, json::Value::array(), nullptr, nullptr);
+    CHECK(plain.error.empty());
+    CHECK_EQ(plain.content, std::string("Just text."));
+    CHECK_EQ(plain.finish_reason, std::string("stop"));
+    CHECK(plain.tool_calls.empty());
+    CHECK(!json::parse(mock.seen(mock.response_requests).back().body)->contains("tools"));
+
+    // A stream that fails says why; so does an "error" event.
+    mock.configure([&] {
+        mock.replies = {[](http::ResponseWriter& w) {
+            w.begin_stream(200, "text/event-stream");
+            w.write_chunk(sse(json::obj({{"type", "response.failed"},
+                                         {"response", json::obj({{"status", "failed"}, {"error", json::obj({{"code", "server_error"}, {"message", "The model is overloaded"}})}})}})));
+            w.end_stream();
+        }};
+    });
+    const ag::ChatResult failed = client.chat({user_msg("hi")}, json::Value::array(), nullptr, nullptr);
+    CHECK(contains(failed.error, "The model is overloaded"));
+    mock.configure([&] {
+        mock.replies = {[](http::ResponseWriter& w) {
+            w.begin_stream(200, "text/event-stream");
+            w.write_chunk(sse(json::obj({{"type", "error"}, {"code", "rate_limit"}, {"message", "Slow down"}})));
+            w.end_stream();
+        }};
+    });
+    const ag::ChatResult errored = client.chat({user_msg("hi")}, json::Value::array(), nullptr, nullptr);
+    CHECK(contains(errored.error, "Slow down"));
+
+    // The backend only streams: even stream=false asks for an event stream.
+    mock.configure([&] { mock.replies = {MockCodex::text_reply_responses("Streamed anyway.")}; });
+    LlmSettings quiet = s;
+    quiet.stream = false;
+    const ag::ChatResult streamed = ag::LlmClient(quiet).chat({user_msg("hi")}, json::Value::array(), nullptr, nullptr);
+    CHECK_EQ(streamed.content, std::string("Streamed anyway."));
+    CHECK((*json::parse(mock.seen(mock.response_requests).back().body))["stream"].as_bool());
+}
+
+TEST(codex_token_is_renewed_before_it_expires_and_after_a_401) {
+    NoProviderKeys clean;
+    Scratch home("codex-refresh");
+    const std::string path = home.sub("auth.json");
+    MockCodex mock;
+    REQUIRE(mock.start());
+    std::string err;
+    const int64_t now = wall_ms() / 1000;
+    const std::vector<ag::Message> msgs = {user_msg("hi")};
+
+    // Expired: renewed first, the new tokens are saved (mode 600) and used for the request.
+    REQUIRE(save_credential(path, codex_login("tok-expired", "refresh-old", now - 10, "acct-old", "gpt-5.3-codex"), &err));
+    const ag::LlmClient client(codex_settings(mock, path));
+    ag::ChatResult r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK(r.error.empty());
+    CHECK_EQ(r.content, std::string("Hello from ChatGPT."));
+    auto tokens = mock.seen(mock.token_requests);
+    REQUIRE(tokens.size() == 1);
+    auto form = http::parse_query(tokens[0].body);
+    CHECK_EQ(form.at("grant_type"), std::string("refresh_token"));
+    CHECK_EQ(form.at("client_id"), std::string("app_EMoamEEZ73f0CkXaXp7hrann"));
+    CHECK_EQ(form.at("refresh_token"), std::string("refresh-old"));
+    auto saved = load_credential(path, "openai-codex");
+    REQUIRE(saved.has_value());
+    CHECK_EQ(saved->refresh_token, std::string("refresh-1"));  // rotated
+    CHECK_EQ(decode_codex_account_id(saved->access_token), std::string("acct-123"));
+    CHECK_EQ(saved->account_id, std::string("acct-123"));
+    CHECK(saved->expires_at >= now + 3500);
+    CHECK_EQ(saved->default_model, std::string("gpt-5.3-codex"));
+    CHECK_EQ(perm_bits(path), 0600u);
+    auto reqs = mock.seen(mock.response_requests);
+    REQUIRE(reqs.size() == 1);
+    CHECK_EQ(reqs[0].header("Authorization"), "Bearer " + saved->access_token);
+    CHECK_EQ(reqs[0].header("chatgpt-account-id"), std::string("acct-123"));
+
+    // The renewed token is used as it is the next time.
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK(r.error.empty());
+    CHECK_EQ(mock.seen(mock.token_requests).size(), size_t(1));
+
+    // Within kCodexRefreshMarginSec of expiring counts as expired; a few minutes of life left does not.
+    CHECK_EQ(kCodexRefreshMarginSec, 120);
+    REQUIRE(save_credential(path, codex_login("tok-near", "refresh-near", now + 100, "acct"), &err));
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK_EQ(mock.seen(mock.token_requests).size(), size_t(2));
+    REQUIRE(save_credential(path, codex_login("tok-fresh", "refresh-fresh", now + 600, "acct-fresh"), &err));
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK_EQ(mock.seen(mock.token_requests).size(), size_t(2));
+    CHECK_EQ(mock.seen(mock.response_requests).back().header("Authorization"), std::string("Bearer tok-fresh"));
+
+    // A token the server rejects is renewed once and the same request is sent again.
+    mock.configure([&] { mock.reject_next_responses = 1; });
+    const size_t sent = mock.seen(mock.response_requests).size();
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK(r.error.empty());
+    CHECK_EQ(r.content, std::string("Hello from ChatGPT."));
+    reqs = mock.seen(mock.response_requests);
+    REQUIRE(reqs.size() == sent + 2);
+    CHECK_EQ(reqs[sent].header("Authorization"), std::string("Bearer tok-fresh"));
+    saved = load_credential(path, "openai-codex");
+    REQUIRE(saved.has_value());
+    CHECK_EQ(reqs[sent + 1].header("Authorization"), "Bearer " + saved->access_token);
+    CHECK(saved->access_token != "tok-fresh");
+    CHECK_EQ(mock.seen(mock.token_requests).size(), size_t(3));
+    CHECK_EQ(mock.seen(mock.token_requests).back().body.find("refresh_token=refresh-fresh") != std::string::npos, true);
+
+    // When the renewed token is refused too, the error comes back instead of a loop.
+    mock.configure([&] { mock.reject_next_responses = 100; });
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK_EQ(r.http_status, 401);
+    CHECK(contains(r.error, "token has expired"));
+    CHECK_EQ(mock.seen(mock.response_requests).size(), sent + 4);
+    mock.configure([&] { mock.reject_next_responses = 0; });
+
+    // refresh_codex_token directly: a refused renewal says how to sign in again and leaves the file alone.
+    const std::string before = *read_text_file(path);
+    mock.configure([&] { mock.token_status = 400; });
+    CodexLoginResult refused = refresh_codex_token(path, mock.endpoints());
+    CHECK(!refused.ok);
+    CHECK(contains(refused.error, "sledge login openai-codex"));
+    CHECK(contains(refused.error, "refresh token reused"));
+    CHECK_EQ(*read_text_file(path), before);
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);  // still fresh enough: nothing asked
+    CHECK(r.error.empty());
+    REQUIRE(save_credential(path, codex_login("tok-expired", "refresh-bad", now - 10), &err));
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK(contains(r.error, "sledge login openai-codex"));
+    mock.configure([&] { mock.token_status = 200; });
+    // No refresh token and an expired access token; no login at all.
+    REQUIRE(save_credential(path, codex_login("tok-expired", "", now - 10), &err));
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK(contains(r.error, "no refresh token"));
+    REQUIRE(remove_credential(path, "openai-codex", &err));
+    refused = refresh_codex_token(path, mock.endpoints());
+    CHECK(!refused.ok);
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK(contains(r.error, "sledge login openai-codex"));
+    CHECK(contains(r.error, "OPENAI_CODEX_TOKEN"));
+
+    // $OPENAI_CODEX_TOKEN is used as it is, with the account id from its own payload, and never renewed.
+    {
+        const std::string env_token = fake_jwt("acct-env", now + 5);
+        const ScopedEnv e("OPENAI_CODEX_TOKEN", env_token);
+        LlmSettings from_env = codex_settings(mock, path);
+        CHECK_EQ(from_env.api_key, env_token);
+        const size_t token_calls = mock.seen(mock.token_requests).size();
+        const ResolvedAuth a = resolve_auth(from_env);
+        CHECK(a.ok);
+        CHECK_EQ(a.source, std::string("env"));
+        CHECK_EQ(a.api_key, env_token);
+        r = ag::LlmClient(from_env).chat(msgs, json::Value::array(), nullptr, nullptr);
+        CHECK(r.error.empty());
+        CHECK_EQ(mock.seen(mock.response_requests).back().header("chatgpt-account-id"), std::string("acct-env"));
+        CHECK_EQ(mock.seen(mock.response_requests).back().header("Authorization"), "Bearer " + env_token);
+        CHECK_EQ(mock.seen(mock.token_requests).size(), token_calls);
+    }
+}
+
+TEST(codex_models_are_listed_from_the_codex_models_endpoint) {
+    NoProviderKeys clean;
+    Scratch home("codex-models");
+    const std::string path = home.sub("auth.json");
+    MockCodex mock;
+    mock.models_body = R"({"models":[{"slug":"gpt-5.3-codex","display_name":"GPT-5.3 Codex"},{"slug":"gpt-5.2-codex","display_name":"GPT-5.2 Codex"}]})";
+    REQUIRE(mock.start());
+    std::string err;
+    const int64_t now = wall_ms() / 1000;
+    REQUIRE(save_credential(path, codex_login("tok-models", "refresh-models", now + 3600, "acct-models"), &err));
+    LlmSettings s = codex_settings(mock, path);
+
+    ag::ModelList list = ag::fetch_provider_models(s);
+    REQUIRE(list.ok);
+    CHECK_EQ(list.url, mock.base() + "/codex/models?client_version=0.172.0");
+    REQUIRE(list.models.size() == 2);
+    CHECK_EQ(list.models[0].id, std::string("gpt-5.2-codex"));
+    CHECK_EQ(list.models[1].id, std::string("gpt-5.3-codex"));
+    CHECK_EQ(list.models[1].name, std::string("GPT-5.3 Codex"));
+    const auto asked = mock.seen(mock.model_requests);
+    REQUIRE(asked.size() == 1);
+    CHECK_EQ(asked[0].query, std::string("client_version=0.172.0"));
+    CHECK_EQ(asked[0].header("Authorization"), std::string("Bearer tok-models"));
+    CHECK_EQ(asked[0].header("chatgpt-account-id"), std::string("acct-models"));
+    CHECK_EQ(asked[0].header("Accept"), std::string("application/json"));
+
+    // A bare "data" array works as well; so does a list of names.
+    mock.configure([&] { mock.models_body = R"({"data":[{"id":"gpt-5.3-codex"}]})"; });
+    list = ag::fetch_provider_models(s);
+    REQUIRE(list.ok);
+    CHECK_EQ(list.models.size(), size_t(1));
+    CHECK_EQ(ag::models_url("https://chatgpt.com/backend-api/codex/responses"), std::string("https://chatgpt.com/backend-api/codex/models"));
+
+    // Not signed in: nothing is asked.
+    REQUIRE(remove_credential(path, "openai-codex", &err));
+    list = ag::fetch_provider_models(s);
+    CHECK(!list.ok);
+    CHECK(contains(list.error, "sledge login openai-codex"));
+    CHECK_EQ(mock.seen(mock.model_requests).size(), size_t(2));
+}
+
+TEST(anthropic_subscription_tokens_are_sent_as_bearer_tokens_and_api_keys_as_x_api_key) {
+    NoProviderKeys clean;
+    Scratch home("anthropic-oauth");
+    const std::string path = home.sub("auth.json");
+    std::mutex mu;
+    std::vector<http::Request> requests;
+    TestServer api;
+    api.server.route("POST", "/v1/messages", [&](const http::Request& req, http::ResponseWriter& w) {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            requests.push_back(req);
+        }
+        w.send_json(200, R"({"content":[{"type":"text","text":"Hi from Claude."}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":4}})");
+    });
+    REQUIRE(api.start());
+    const auto last = [&] {
+        std::lock_guard<std::mutex> lock(mu);
+        return requests.back();
+    };
+    const std::vector<ag::Message> msgs = {user_msg("hi")};
+    const auto ask = [&](const std::string& key, const std::string& auth_path = std::string()) {
+        LlmSettings s = provider_settings("anthropic", auth_path);
+        if (!key.empty()) s.api_key = key;
+        s.api_url = api.url("/v1/messages");
+        s.stream = false;
+        return ag::LlmClient(s).chat(msgs, json::Value::array(), nullptr, nullptr);
+    };
+
+    // A subscription token (claude setup-token): a bearer token, with the OAuth beta header and no x-api-key.
+    ag::ChatResult r = ask("sk-ant-oat01-subscription");
+    CHECK(r.error.empty());
+    CHECK_EQ(r.content, std::string("Hi from Claude."));
+    CHECK_EQ(last().header("Authorization"), std::string("Bearer sk-ant-oat01-subscription"));
+    CHECK_EQ(last().header("anthropic-beta"), std::string("oauth-2025-04-20"));
+    CHECK_EQ(last().header("anthropic-version"), std::string("2023-06-01"));
+    CHECK(last().header("x-api-key").empty());
+
+    // An API key keeps x-api-key and sends neither of the other two.
+    r = ask("sk-ant-api03-plain");
+    CHECK(r.error.empty());
+    CHECK_EQ(last().header("x-api-key"), std::string("sk-ant-api03-plain"));
+    CHECK(last().header("Authorization").empty());
+    CHECK(last().header("anthropic-beta").empty());
+
+    // From the environment, the prefix decides the same way.
+    {
+        const ScopedEnv e("ANTHROPIC_API_KEY", "sk-ant-oat01-from-env");
+        r = ask("");
+        CHECK_EQ(last().header("Authorization"), std::string("Bearer sk-ant-oat01-from-env"));
+        CHECK(last().header("x-api-key").empty());
+    }
+
+    // A login saved as "oauth_anthropic" is a bearer token whatever the token looks like.
+    StoredCredential saved = api_key_login("anthropic", "opaque-subscription-token");
+    saved.type = "oauth_anthropic";
+    std::string err;
+    REQUIRE(save_credential(path, saved, &err));
+    const auto loaded = load_credential(path, "anthropic");
+    REQUIRE(loaded.has_value());
+    CHECK_EQ(loaded->type, std::string("oauth_anthropic"));
+    CHECK_EQ(loaded->api_key, std::string("opaque-subscription-token"));
+    CHECK(!loaded->oauth());  // the key is read like an API key
+    CHECK_EQ(read_json_file(path)["anthropic"]["type"].as_string(), std::string("oauth_anthropic"));
+    r = ask("", path);
+    CHECK(r.error.empty());
+    CHECK_EQ(last().header("Authorization"), std::string("Bearer opaque-subscription-token"));
+    CHECK_EQ(last().header("anthropic-beta"), std::string("oauth-2025-04-20"));
+    CHECK(last().header("x-api-key").empty());
+    for (const ProviderStatus& st : provider_statuses(path)) {
+        if (st.info->name == "anthropic") CHECK_EQ(st.auth, std::string("oauth"));
+    }
+    // Saved again as a plain key, it goes back to x-api-key.
+    REQUIRE(save_credential(path, api_key_login("anthropic", "sk-ant-api03-saved"), &err));
+    r = ask("", path);
+    CHECK_EQ(last().header("x-api-key"), std::string("sk-ant-api03-saved"));
+    CHECK(last().header("Authorization").empty());
+}
+
 TEST(model_listing_asks_every_provider_with_its_own_credentials) {
     NoProviderKeys clean;
     Scratch home("model-listing");
@@ -6447,7 +7181,7 @@ std::string home_auth_path(const Scratch& home) { return home.sub(".config/sledg
 
 }  // namespace
 
-TEST(cli_providers_lists_the_17_providers_with_their_auth_status) {
+TEST(cli_providers_lists_the_18_providers_with_their_auth_status) {
     if (cli_binary().empty()) return;
     Scratch home("cli-providers-home"), ws("cli-providers-ws");
     CliEnv env(home.str());
@@ -6486,13 +7220,13 @@ TEST(cli_providers_lists_the_17_providers_with_their_auth_status) {
     REQUIRE(j.has_value());
     CHECK_EQ((*j)["active"].as_string(), std::string("openai"));
     CHECK_EQ((*j)["auth_file"].as_string(), auth);
-    REQUIRE((*j)["providers"].size() == 17);
-    for (size_t i = 0; i < 17; ++i) CHECK_EQ((*j)["providers"][i]["name"].as_string(), provider_catalog()[i].name);
+    REQUIRE((*j)["providers"].size() == 18);
+    for (size_t i = 0; i < 18; ++i) CHECK_EQ((*j)["providers"][i]["name"].as_string(), provider_catalog()[i].name);
     CHECK((*j)["providers"][4]["active"].as_bool());
     CHECK((*j)["providers"][4]["logged_in"].as_bool());
     CHECK_EQ((*j)["providers"][4]["auth"].as_string(), std::string("api_key"));
     CHECK_EQ((*j)["providers"][0]["aliases"].size(), size_t(5));
-    CHECK((*j)["providers"][9]["env_set"].as_bool());  // groq
+    CHECK((*j)["providers"][10]["env_set"].as_bool());  // groq
     CHECK(!contains(r.out, "sk-secret-1"));
 
     r = run_sledge({"--workspace", ws.str(), "providers", "extra"});
@@ -6531,6 +7265,21 @@ TEST(cli_login_saves_keys_privately_and_logout_removes_them) {
     CHECK_EQ(stored->api_key, std::string("sk-cli-rotated"));
     CHECK_EQ(stored->default_model, std::string("gpt-5"));
     CHECK_EQ(load_credentials(auth).size(), size_t(1));  // replaced, not added
+
+    // Anthropic takes an API key or a Claude Pro/Max setup-token; the prompt says so and the token's type is saved.
+    r = run_sledge({"--workspace", ws.str(), "login", "anthropic"}, "sk-ant-oat01-cli-token\n\n");
+    CHECK(r.ok());
+    CHECK(contains(r.out, "sk-ant-api... key, or a Claude Pro/Max sk-ant-oat... setup-token"));
+    CHECK(contains(r.out, "Saved the Anthropic (Claude) setup-token"));
+    CHECK(!contains(r.out, "sk-ant-oat01-cli-token"));
+    CHECK_EQ(read_json_file(auth)["anthropic"]["type"].as_string(), std::string("oauth_anthropic"));
+    CHECK_EQ(load_credential(auth, "anthropic")->api_key, std::string("sk-ant-oat01-cli-token"));
+    r = run_sledge({"--workspace", ws.str(), "login", "claude"}, "sk-ant-api03-cli-key\n\n");
+    CHECK(r.ok());
+    CHECK(contains(r.out, "Saved the Anthropic (Claude) key"));
+    CHECK_EQ(read_json_file(auth)["anthropic"]["type"].as_string(), std::string("api_key"));
+    std::string remove_error;
+    CHECK(remove_credential(auth, "anthropic", &remove_error));
 
     // --model answers the model question up front.
     r = run_sledge({"--workspace", ws.str(), "--model", "llama-3.1-8b-instant", "login", "groq"}, "gsk-cli-1\n");
@@ -6580,7 +7329,7 @@ TEST(cli_login_saves_keys_privately_and_logout_removes_them) {
     CHECK(contains(r.out, "Sign in to a provider"));
     CHECK(contains(r.out, "  1) local"));
     CHECK(contains(r.out, "  3) github-copilot"));
-    CHECK(contains(r.out, " 17) custom"));
+    CHECK(contains(r.out, " 18) custom"));
     CHECK(contains(r.out, "OpenAI  [logged in]"));
     CHECK(contains(r.out, "Local server (Fenrir, llama.cpp)  [no sign-in needed]"));
     CHECK_EQ(load_credential(auth, "mistral")->api_key, std::string("m-key-menu"));
@@ -6737,7 +7486,7 @@ TEST(cli_chat_switches_models_and_signs_in_and_out) {
     CHECK(contains(out, "/model <provider>/<model> switches both"));
     CHECK(contains(out, "unknown provider 'bogus'"));
     // /login: the key is asked for without being echoed or kept in the output, then it is saved, and n stays put.
-    CHECK(contains(out, "API key for Anthropic (Claude), input hidden:"));
+    CHECK(contains(out, "API key for Anthropic (Claude) (an sk-ant-api... key, or a Claude Pro/Max sk-ant-oat... setup-token), input hidden:"));
     CHECK(contains(out, "Saved the Anthropic (Claude) key"));
     CHECK(contains(out, "Switch to anthropic now? [Y/n]"));
     CHECK(!contains(out, "sk-ant-chat"));
@@ -6758,7 +7507,7 @@ TEST(cli_chat_switches_models_and_signs_in_and_out) {
     for (const char* cmd : {"/model [spec]", "/models [provider]", "/providers ", "/login [provider]", "/logout [provider]", "<provider>/<model>"}) {
         CHECK(contains(out, cmd));
     }
-    CHECK(contains(out, "the 17 built-in providers"));
+    CHECK(contains(out, "the 18 built-in providers"));
     CHECK(!load_credential(auth, "anthropic").has_value());
     REQUIRE(load_credential(auth, "openai").has_value());
     CHECK_EQ(load_credential(auth, "openai")->api_key, std::string("sk-oa-chat"));
