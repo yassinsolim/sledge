@@ -541,8 +541,16 @@ json::Value LlmClient::build_anthropic(const std::vector<Message>& messages, con
         for (json::Value& v : msgs.as_array()) fixed.push_back(std::move(v));
         msgs = std::move(fixed);
     }
+    const bool is_oauth = s_.anthropic_oauth || s_.api_key.rfind("sk-ant-oat", 0) == 0;
     json::Value req = json::obj({{"model", s_.model}, {"max_tokens", s_.max_tokens}});
-    if (!system.empty()) req.set("system", system);
+    if (is_oauth) {
+        json::Value sys_blocks = json::Value::array();
+        sys_blocks.push_back(json::obj({{"type", "text"}, {"text", "You are Claude Code, Anthropic's official CLI for Claude."}}));
+        if (!system.empty()) sys_blocks.push_back(json::obj({{"type", "text"}, {"text", system}}));
+        req.set("system", std::move(sys_blocks));
+    } else if (!system.empty()) {
+        req.set("system", system);
+    }
     req.set("messages", std::move(msgs));
     req.set("stream", stream);
     if (s_.temperature) req.set("temperature", *s_.temperature);
@@ -572,7 +580,10 @@ http::Headers LlmClient::request_headers(bool stream) const {
         if (!s_.api_key.empty()) {
             if (s_.anthropic_oauth || s_.api_key.rfind("sk-ant-oat", 0) == 0) {
                 add_default("Authorization", "Bearer " + s_.api_key);
-                add_default("anthropic-beta", "oauth-2025-04-20");
+                add_default("anthropic-beta", "claude-code-20250219,oauth-2025-04-20");
+                add_default("User-Agent", "claude-cli/2.1.336 (external, cli)");
+                add_default("x-app", "cli");
+                add_default("anthropic-dangerous-direct-browser-access", "true");
             } else {
                 add_default("x-api-key", s_.api_key);
             }

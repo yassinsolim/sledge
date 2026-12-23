@@ -6577,7 +6577,8 @@ TEST(anthropic_subscription_tokens_are_sent_as_bearer_tokens_and_api_keys_as_x_a
     CHECK(r.error.empty());
     CHECK_EQ(r.content, std::string("Hi from Claude."));
     CHECK_EQ(last().header("Authorization"), std::string("Bearer sk-ant-oat01-subscription"));
-    CHECK_EQ(last().header("anthropic-beta"), std::string("oauth-2025-04-20"));
+    CHECK_EQ(last().header("anthropic-beta"), std::string("claude-code-20250219,oauth-2025-04-20"));
+    CHECK_EQ(last().header("x-app"), std::string("cli"));
     CHECK_EQ(last().header("anthropic-version"), std::string("2023-06-01"));
     CHECK(last().header("x-api-key").empty());
 
@@ -6610,7 +6611,7 @@ TEST(anthropic_subscription_tokens_are_sent_as_bearer_tokens_and_api_keys_as_x_a
     r = ask("", path);
     CHECK(r.error.empty());
     CHECK_EQ(last().header("Authorization"), std::string("Bearer opaque-subscription-token"));
-    CHECK_EQ(last().header("anthropic-beta"), std::string("oauth-2025-04-20"));
+    CHECK_EQ(last().header("anthropic-beta"), std::string("claude-code-20250219,oauth-2025-04-20"));
     CHECK(last().header("x-api-key").empty());
     for (const ProviderStatus& st : provider_statuses(path)) {
         if (st.info->name == "anthropic") CHECK_EQ(st.auth, std::string("oauth"));
@@ -6923,7 +6924,7 @@ TEST(anthropic_browser_login_takes_the_redirect_on_the_loopback_server_and_saves
     const auto sent = mock.seen(mock.message_requests);
     REQUIRE(sent.size() == 1);
     CHECK_EQ(sent[0].header("Authorization"), std::string("Bearer sk-ant-oat01-access-1"));
-    CHECK_EQ(sent[0].header("anthropic-beta"), std::string("oauth-2025-04-20"));
+    CHECK_EQ(sent[0].header("anthropic-beta"), std::string("claude-code-20250219,oauth-2025-04-20"));
     CHECK(sent[0].header("x-api-key").empty());
     CHECK(mock.seen(mock.refresh_requests).empty());
 }
@@ -7098,7 +7099,7 @@ TEST(anthropic_token_is_renewed_before_it_expires_and_after_a_401) {
     auto sent = mock.seen(mock.message_requests);
     REQUIRE(sent.size() == 1);
     CHECK_EQ(sent[0].header("Authorization"), std::string("Bearer sk-ant-oat01-renewed-1"));
-    CHECK_EQ(sent[0].header("anthropic-beta"), std::string("oauth-2025-04-20"));
+    CHECK_EQ(sent[0].header("anthropic-beta"), std::string("claude-code-20250219,oauth-2025-04-20"));
 
     // The renewed token is used as it is the next time.
     r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
