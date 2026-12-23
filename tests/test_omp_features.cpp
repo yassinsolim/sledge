@@ -8863,4 +8863,20 @@ TEST(cli_settings_persists_theme_and_fallback) {
     CHECK(contains(*raw, "\"local/3b\""));
 }
 
+TEST(cli_update_check_reads_release_api) {
+    if (cli_binary().empty()) return;
+    Scratch home("cli-upd-home"), ws("cli-upd-ws");
+    CliEnv env(home.str());
+    TestServer api;
+    api.server.route("GET", "/latest", [](const http::Request&, http::ResponseWriter& w) {
+        w.send_json(200, R"({"tag_name":"v9.9.9","assets":[]})");
+    });
+    REQUIRE(api.start());
+    const ScopedEnv upd("SLEDGE_UPDATE_API", strf("http://127.0.0.1:%d/latest", api.server.port()));
+    const proc::Result r = run_sledge({"--workspace", ws.str(), "update", "--check"});
+    CHECK(r.ok());
+    CHECK(contains(r.out, "update available:"));
+    CHECK(contains(r.out, "9.9.9"));
+}
+
 TEST_MAIN()

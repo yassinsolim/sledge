@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(sledge
-  VERSION 0.1.0
+  VERSION 0.2.1
   DESCRIPTION "On-device Android native development and game optimization agent"
   HOMEPAGE_URL "https://github.com/yassinsolim/sledge"
   LANGUAGES CXX)

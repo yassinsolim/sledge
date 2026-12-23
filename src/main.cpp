@@ -14,6 +14,10 @@
 #include <vector>
 
 #include <unistd.h>
+#include <sys/stat.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 #include "agent/agent_loop.hpp"
 #include "agent/auth.hpp"
@@ -114,7 +118,8 @@ struct Cli {
 
 const std::set<std::string> kBoolFlags = {"json",       "reset",        "errors-only", "yes",         "no-color",
                                           "no-token",   "open",         "no-gpu-api",  "print-config", "help",
-                                          "version",    "force",        "unrestricted", "continue",   "no-session"};
+                                          "version",    "force",        "unrestricted", "continue",   "no-session",
+                                          "check"};
 const std::set<std::string> kGlobalOptions = {"config",    "profile",   "privilege", "provider",         "api-url",
                                               "model",     "workspace", "approval",  "tool-mode",        "adb-serial",
                                               "reasoning-effort"};
@@ -141,6 +146,7 @@ const std::map<std::string, std::pair<std::set<std::string>, std::set<std::strin
     {"providers", {{}, {"json"}}},
     {"models", {{}, {"json"}}},
     {"config", {{}, {"force"}}},
+    {"update", {{}, {"force", "check"}}},
     {"version", {{}, {}}},
     {"help", {{}, {}}},
 };
@@ -273,6 +279,7 @@ Other
   tools [--json]                             list agent tools
   tool <name> ['{"json":"args"}']            run one tool directly and print its JSON
   config [show|init|path] [--force]          show or create ~/.config/sledge/config.json
+  update [--check] [--force]                 check for or install the latest GitHub release binary in place
   version
 
 Global options
@@ -2300,6 +2307,139 @@ int cmd_settings(const Cli& cli, Env& env) {
     return 0;
 }
 
+std::string self_executable_path(const char* argv0) {
+#if defined(__APPLE__)
+    uint32_t sz = 0;
+    ::_NSGetExecutablePath(nullptr, &sz);
+    if (sz > 0) {
+        std::string buf(sz, '\0');
+        if (::_NSGetExecutablePath(buf.data(), &sz) == 0) {
+            char real[4096];
+            if (::realpath(buf.c_str(), real)) return std::string(real);
+            return std::string(buf.c_str());
+        }
+    }
+#else
+    char buf[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        return std::string(buf);
+    }
+#endif
+    if (argv0 && *argv0) {
+        char real[4096];
+        if (::realpath(argv0, real)) return std::string(real);
+        return std::string(argv0);
+    }
+    return {};
+}
+
+std::string release_target_name() {
+    const std::string os = std::string(platform_name()) == "macos" ? "darwin" : std::string(platform_name());
+    return os + "-" + arch_name();
+}
+
+int cmd_update(const Cli& cli, const char* argv0) {
+    const std::string target = release_target_name();
+    const std::string api_base = env("SLEDGE_UPDATE_API");
+    const std::string release_api =
+        api_base.empty() ? "https://api.github.com/repos/yassinsolim/sledge/releases/latest" : api_base;
+
+    http::RequestOptions ro;
+    ro.connect_timeout_ms = 10000;
+    ro.idle_timeout_ms = 20000;
+    ro.cancel = &g_interrupted;
+    const http::Response meta =
+        http::request("GET", release_api, {{"Accept", "application/vnd.github+json"}, {"User-Agent", "sledge-updater"}}, {}, ro);
+    if (!meta.ok()) {
+        eprint(term::red("error: ") + "could not check latest release: " +
+               (meta.error.empty() ? strf("HTTP %d", meta.status) : meta.error) + "\n");
+        return 1;
+    }
+    const auto parsed = json::parse(meta.body);
+    if (!parsed || !parsed->is_object()) {
+        eprint(term::red("error: ") + "unexpected release metadata\n");
+        return 1;
+    }
+    const std::string tag = parsed->get("tag_name").as_string();
+    std::string latest = tag;
+    if (!latest.empty() && (latest[0] == 'v' || latest[0] == 'V')) latest.erase(0, 1);
+    if (latest.empty()) {
+        eprint(term::red("error: ") + "release metadata has no tag_name\n");
+        return 1;
+    }
+
+    const std::string asset_name = "sledge-" + target;
+    std::string download_url;
+    for (const json::Value& a : parsed->get("assets").as_array()) {
+        if (a.get("name").as_string() == asset_name && a.get("browser_download_url").is_string()) {
+            download_url = a.get("browser_download_url").as_string();
+            break;
+        }
+    }
+    if (download_url.empty()) {
+        download_url = "https://github.com/yassinsolim/sledge/releases/download/" + tag + "/" + asset_name;
+    }
+
+    const bool same = latest == SLEDGE_VERSION;
+    if (cli.has("check")) {
+        if (same) {
+            print(term::green("up to date: ") + "sledge " + SLEDGE_VERSION + " (" + target + ")\n");
+        } else {
+            print(term::yellow("update available: ") + SLEDGE_VERSION + " -> " + latest + " (" + tag + ")\n");
+            print(term::dim("run `sledge update` to install it") + "\n");
+        }
+        return 0;
+    }
+    if (same && !cli.has("force")) {
+        print(term::green("already up to date: ") + "sledge " + SLEDGE_VERSION + " (" + target + ")\n");
+        print(term::dim("pass --force to re-download " + tag) + "\n");
+        return 0;
+    }
+
+    const std::string exe_path = self_executable_path(argv0);
+    if (exe_path.empty()) {
+        eprint(term::red("error: ") + "could not locate the running sledge binary\n");
+        return 1;
+    }
+    const std::string tmp_path = exe_path + ".update." + std::to_string(::getpid());
+
+    print("Downloading " + asset_name + " (" + tag + ")...\n");
+    proc::Options po;
+    po.timeout_ms = 120000;
+    po.cancel = &g_interrupted;
+    const proc::Result dl = proc::run({"curl", "-fsSL", "--retry", "2", "-o", tmp_path, download_url}, po);
+    if (!dl.ok()) {
+        ::unlink(tmp_path.c_str());
+        eprint(term::red("error: ") + "download failed (" + dl.describe() + "): " + std::string(trim(dl.err)) + "\n");
+        return 1;
+    }
+    if (::chmod(tmp_path.c_str(), 0755) != 0) {
+        ::unlink(tmp_path.c_str());
+        eprint(term::red("error: ") + "chmod failed: " + std::strerror(errno) + "\n");
+        return 1;
+    }
+
+    // Smoke-check the downloaded binary before replacing the running one.
+    proc::Options vo;
+    vo.timeout_ms = 10000;
+    const proc::Result chk = proc::run({tmp_path, "--version"}, vo);
+    if (!chk.ok() || chk.out.rfind("sledge ", 0) != 0) {
+        ::unlink(tmp_path.c_str());
+        eprint(term::red("error: ") + "downloaded binary failed verification (" + chk.describe() + ")\n");
+        return 1;
+    }
+    if (::rename(tmp_path.c_str(), exe_path.c_str()) != 0) {
+        const int e = errno;
+        ::unlink(tmp_path.c_str());
+        eprint(term::red("error: ") + "cannot replace " + exe_path + ": " + std::strerror(e) + "\n");
+        return 1;
+    }
+    print(term::green("Updated ") + exe_path + "\n  " + std::string(trim(chk.out)) + "\n");
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2344,8 +2484,8 @@ int main(int argc, char** argv) {
     if (cli.has("unrestricted")) cfg.unrestricted_fs = true;
     for (const std::string& w : cfg.warnings) eprint(term::yellow("warning: ") + w + "\n");
 
-    const std::set<std::string> cancellable = {"fps",   "thermals", "trace", "ask",   "chat",  "serve", "tool",
-                                               "rpc",   "pkg",      "login", "models", "setup", "settings"};
+    const std::set<std::string> cancellable = {"fps",   "thermals", "trace", "ask",   "chat",   "serve", "tool",
+                                               "rpc",   "pkg",      "login", "models", "setup", "settings", "update"};
     if (cancellable.count(cli.command)) install_interrupt_handler();
 
     // The agent's file tools never see Sledge's own config or its credentials file: they hold API keys and tokens.
@@ -2387,6 +2527,7 @@ int main(int argc, char** argv) {
     if (c == "config") return cmd_config(cli, env);
     if (c == "setup") return cmd_setup(cli, env);
     if (c == "settings") return cmd_settings(cli, env);
+    if (c == "update") return cmd_update(cli, argv[0]);
     print(kUsage);
     return 2;
 }
