@@ -8867,16 +8867,31 @@ TEST(cli_update_check_reads_release_api) {
     if (cli_binary().empty()) return;
     Scratch home("cli-upd-home"), ws("cli-upd-ws");
     CliEnv env(home.str());
+    std::string tag = "v9.9.9";
     TestServer api;
-    api.server.route("GET", "/latest", [](const http::Request&, http::ResponseWriter& w) {
-        w.send_json(200, R"({"tag_name":"v9.9.9","assets":[]})");
+    api.server.route("GET", "/latest", [&](const http::Request&, http::ResponseWriter& w) {
+        w.send_json(200, std::string(R"({"tag_name":")") + tag + R"(","assets":[]})");
     });
     REQUIRE(api.start());
     const ScopedEnv upd("SLEDGE_UPDATE_API", strf("http://127.0.0.1:%d/latest", api.server.port()));
-    const proc::Result r = run_sledge({"--workspace", ws.str(), "update", "--check"});
+
+    // Newer release available
+    proc::Result r = run_sledge({"--workspace", ws.str(), "update", "--check"});
     CHECK(r.ok());
     CHECK(contains(r.out, "update available:"));
     CHECK(contains(r.out, "9.9.9"));
+
+    // Equal release is up to date
+    tag = std::string("v") + SLEDGE_VERSION;
+    r = run_sledge({"--workspace", ws.str(), "update", "--check"});
+    CHECK(r.ok());
+    CHECK(contains(r.out, "up to date:"));
+
+    // Older release is refused as a downgrade even with --force
+    tag = "v0.1.0";
+    r = run_sledge({"--workspace", ws.str(), "update", "--force"});
+    CHECK(r.ok());
+    CHECK(contains(r.out, "refusing downgrade"));
 }
 
 TEST_MAIN()
