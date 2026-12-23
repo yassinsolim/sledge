@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -576,7 +577,7 @@ TEST(reasoning_effort_from_config_environment_and_flags) {
     Config cfg = load_config(ov);
     CHECK(cfg.warnings.empty());
     CHECK_EQ(cfg.llm.reasoning_effort, std::string("high"));
-    CHECK(!cfg.show_reasoning);
+    CHECK(!cfg.show_thinking);  // the key was called show_reasoning before
     CHECK(!cfg.save_sessions);
     CHECK_EQ(config_json(cfg, true)["llm"]["reasoning_effort"].as_string(), std::string("high"));
 
@@ -2152,6 +2153,9 @@ TEST(dashboard_page_has_the_omp_controls) {
         CHECK(contains(html, needle));
     }
     for (const char* value : {"low", "medium", "high", "xhigh"}) CHECK(contains(html, std::string("value=\"") + value + "\""));
+    // The page starts the thinking blocks open or folded as the config file says (show_thinking, once show_reasoning).
+    CHECK(contains(html, "s.show_thinking"));
+    CHECK(!contains(html, "show_reasoning"));
 }
 
 // ---- session branches, executable extensions, packages and the RPC mode ----------------------------------------------
@@ -8191,6 +8195,117 @@ TEST(cli_tools_save_lessons_and_manage_skills) {
     r = run_sledge({"--workspace", ws.str(), "tools"});
     CHECK(r.ok());
     for (const char* name : {"save_lesson", "list_lessons", "manage_skill"}) CHECK(contains(r.out, name));
+}
+
+TEST(themes_switch_and_mono_disables_color) {
+    term::init(false);
+    for (const char* name : {"default", "nord", "amber", "high-contrast", "mono"}) {
+        CHECK(term::set_theme(name));
+        CHECK_EQ(term::theme_name(), std::string(name));
+    }
+    CHECK(!term::set_theme("unknown-theme"));
+    CHECK(term::set_theme("default"));
+}
+
+TEST(save_config_persists_settings_privately_and_keeps_profiles) {
+    Scratch dir("cfg-save");
+    const std::string cfg_path = dir.sub("sledge/config.json");
+    const std::string auth_path = dir.sub("sledge/auth.json");
+    dir.write("sledge/config.json", R"({"profiles":{"fast":{"provider":"local","model":"3b"}},"custom_key":"keep"})");
+
+    Config cfg;
+    cfg.config_path = cfg_path;
+    cfg.auth_path = auth_path;
+    CHECK(!is_first_run(cfg));
+    cfg.theme = "nord";
+    cfg.show_thinking = false;
+    cfg.fallback_models = {"local/3b", "ollama/qwen"};
+    cfg.approval = "auto";
+    std::string err;
+    REQUIRE(save_config(cfg, cfg_path, &err, {"theme", "show_thinking", "fallback_models", "approval"}));
+    CHECK(err.empty());
+
+    struct stat st {};
+    REQUIRE(::stat(cfg_path.c_str(), &st) == 0);
+    CHECK_EQ(static_cast<unsigned>(st.st_mode & 0777), 0600u);
+
+    const auto raw = read_text_file(cfg_path);
+    REQUIRE(raw.has_value());
+    const auto parsed = json::parse(*raw);
+    REQUIRE(parsed.has_value());
+    CHECK_EQ(parsed->get("theme").as_string(), std::string("nord"));
+    CHECK(!parsed->get("show_thinking").as_bool());
+    CHECK_EQ(parsed->get("approval").as_string(), std::string("auto"));
+    CHECK_EQ(parsed->get("custom_key").as_string(), std::string("keep"));
+    CHECK_EQ(parsed->get("profiles").get("fast").get("model").as_string(), std::string("3b"));
+    REQUIRE(parsed->get("fallback_models").as_array().size() == 2);
+    CHECK_EQ(parsed->get("fallback_models").as_array()[0].as_string(), std::string("local/3b"));
+}
+
+TEST(agent_falls_back_when_primary_provider_errors) {
+    Scratch ws("fb-ws"), home("fb-home");
+    int primary_hits = 0, fallback_hits = 0;
+    TestServer primary_srv;
+    primary_srv.server.route("POST", "/v1/chat/completions", [&](const http::Request&, http::ResponseWriter& rw) {
+        ++primary_hits;
+        rw.send_json(500, R"({"error":{"message":"primary down"}})");
+    });
+    REQUIRE(primary_srv.start());
+
+    TestServer fallback_srv;
+    fallback_srv.server.route("POST", "/v1/chat/completions", [&](const http::Request&, http::ResponseWriter& rw) {
+        ++fallback_hits;
+        rw.send_json(200,
+                     R"({"choices":[{"message":{"role":"assistant","content":"recovered via fallback"},"finish_reason":"stop"}]})");
+    });
+    REQUIRE(fallback_srv.start());
+
+    Config cfg;
+    cfg.save_sessions = false;
+    cfg.auth_path = home.sub("auth.json");
+    cfg.llm.provider = "local";
+    cfg.llm.api_url = strf("http://127.0.0.1:%d/v1/chat/completions", primary_srv.server.port());
+    cfg.llm.model = "primary-m";
+    cfg.llm.stream = false;
+    cfg.llm.tool_mode = "native";
+    cfg.profiles = json::obj({{"backup", json::obj({{"provider", "local"},
+                                                    {"api_url", strf("http://127.0.0.1:%d/v1/chat/completions", fallback_srv.server.port())},
+                                                    {"model", "backup-m"},
+                                                    {"stream", false}})}});
+    cfg.fallback_models = {"backup"};
+
+    const tools::ToolRegistry reg = tools::build_default_registry();
+    const DeviceShell shell;
+    const tools::Workspace workspace(ws.str());
+    ag::Agent agent(cfg, reg, shell, workspace);
+    Recorder rec;
+    const ag::RunResult res = agent.run("hello", rec, nullptr);
+    primary_srv.stop();
+    fallback_srv.stop();
+
+    CHECK(res.error.empty());
+    CHECK_EQ(res.final_text, std::string("recovered via fallback"));
+    CHECK(primary_hits >= 1);
+    CHECK_EQ(fallback_hits, 1);
+    bool saw_notice = false;
+    for (const std::string& n : rec.notices) {
+        if (contains(n, "falling back") || contains(n, "backup")) saw_notice = true;
+    }
+    CHECK(saw_notice);
+}
+
+TEST(cli_settings_persists_theme_and_fallback) {
+    if (cli_binary().empty()) return;
+    Scratch home("cli-set-home"), ws("cli-set-ws");
+    CliEnv env(home.str());
+    proc::Result r = run_sledge({"--workspace", ws.str(), "settings", "theme", "amber"});
+    CHECK(r.ok());
+    r = run_sledge({"--workspace", ws.str(), "settings", "fallback", "local/3b"});
+    CHECK(r.ok());
+    const auto raw = read_text_file(home.sub(".config/sledge/config.json"));
+    REQUIRE(raw.has_value());
+    CHECK(contains(*raw, "\"amber\""));
+    CHECK(contains(*raw, "\"local/3b\""));
 }
 
 TEST_MAIN()

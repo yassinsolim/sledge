@@ -704,7 +704,7 @@ async function status() {
     $("dev").title = s.privilege_detail + " | " + s.endpoint + " | " + s.workspace +
       (s.context_files.length ? " | context: " + s.context_files.join(", ") : "") + (s.session ? " | session " + s.session : "");
     if (document.activeElement !== $("effort")) $("effort").value = s.reasoning_effort || "";
-    if (localStorage.getItem("sledge-thinking") === null) { showThinking = !!s.show_reasoning; applyThinking(); }
+    if (localStorage.getItem("sledge-thinking") === null) { showThinking = !!s.show_thinking; applyThinking(); }
   } catch (e) {
     $("dev").textContent = e.message;
   }

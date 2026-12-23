@@ -392,7 +392,7 @@ int run_web_ui(const Config& cfg, const DeviceShell& shell, const tools::ToolReg
                                      {"workspace", st.workspace.root()},
                                      {"busy", st.chat.busy.load()},
                                      {"reasoning_effort", effort},
-                                     {"show_reasoning", st.cfg.show_reasoning},
+                                     {"show_thinking", st.cfg.show_thinking},
                                      {"session", session},
                                      {"sessions_saved", !st.opts.sessions_dir.empty()},
                                      {"context_files", std::move(context_files)}}));

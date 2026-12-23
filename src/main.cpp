@@ -6,6 +6,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -93,6 +94,7 @@ void print(const std::string& s) {
 
 struct Cli {
     std::string command;
+    bool bare = false;  // no command was given
     std::vector<std::string> pos;
     std::map<std::string, std::string> opt;
     std::set<std::string> flags;
@@ -126,6 +128,8 @@ const std::map<std::string, std::pair<std::set<std::string>, std::set<std::strin
     {"logcat", {{"pkg", "tag", "priority", "lines"}, {"json", "errors-only"}}},
     {"ask", {{}, {"json", "no-session"}}},
     {"chat", {{"session"}, {"continue", "no-session"}}},
+    {"setup", {{}, {}}},
+    {"settings", {{}, {}}},
     {"rpc", {{}, {"no-session"}}},
     {"serve", {{"host", "port", "token", "display"}, {"no-token", "open", "no-session"}}},
     {"sessions", {{}, {"json"}}},
@@ -141,7 +145,9 @@ const std::map<std::string, std::pair<std::set<std::string>, std::set<std::strin
     {"help", {{}, {}}},
 };
 
-Cli parse_cli(int argc, char** argv) {
+// Without a command, a terminal gets the chat (`interactive`) and a pipe gets the usage text, so a script that calls
+// plain `sledge` never waits for input.
+Cli parse_cli(int argc, char** argv, bool interactive) {
     Cli c;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -195,7 +201,8 @@ Cli parse_cli(int argc, char** argv) {
         }
     }
     if (c.command.empty() && c.has("version")) c.command = "version";
-    if (c.command.empty()) c.command = "help";
+    c.bare = c.command.empty();
+    if (c.command.empty()) c.command = interactive ? "chat" : "help";
     auto it = kCommandOptions.find(c.command);
     if (it == kCommandOptions.end()) {
         if (c.command != "__gpu-probe") c.error = "unknown command '" + c.command + "' (see sledge help)";
@@ -218,7 +225,9 @@ Cli parse_cli(int argc, char** argv) {
 
 const char* kUsage = R"(sledge - Android native development and game optimization agent
 
-Usage: sledge <command> [options]
+Usage: sledge [command] [options]
+
+With no command, in a terminal, sledge opens the chat (after the guided setup, the first time).
 
 Device tools
   probe [--json] [--no-gpu-api]              device, SoC, clocks, GPU drivers, memory, thermals
@@ -234,7 +243,11 @@ Device tools
 Agent
   ask "<prompt>" [--json] [--no-session]     one-shot agent run with all tools ("-" reads stdin)
   chat [--continue | --session ID] [--no-session]
-                                             interactive agent (/help inside for commands)
+                                             interactive agent (/help inside for commands); same as plain `sledge`
+  setup                                      guided setup: theme, provider sign-in, model, fallback model, approvals;
+                                             saved to ~/.config/sledge/config.json (/setup inside the chat)
+  settings [key value]                       show the settings, or change one and save it: theme, thinking, reasoning,
+                                             approval, fallback, sessions, budget, max_turns, stream (/settings inside)
   rpc [--no-session]                         headless JSON-RPC: one JSON request per line on stdin; events and
                                              responses, one JSON document per line, on stdout
   sessions [--json]                          saved conversations: id, time, model, turns, first prompt
@@ -536,7 +549,7 @@ int cmd_ask(const Cli& cli, Env& env) {
         print(out.dump(2) + "\n");
         return !r.error.empty() ? 1 : r.cancelled ? 130 : 0;
     }
-    TerminalObserver obs(true, env.cfg.show_reasoning);
+    TerminalObserver obs(true, env.cfg.show_thinking);
     agent::RunResult r = ag.run(prompt, obs, &g_interrupted);
     obs.finish_line();
     if (!r.error.empty()) {
@@ -552,7 +565,7 @@ int cmd_ask(const Cli& cli, Env& env) {
 
 void print_tool_list(const tools::ToolRegistry& reg) {
     for (const tools::ToolSpec& t : reg.tools()) {
-        print(term::bold(strf("%-17s", t.name.c_str())) + " " + t.description + "\n");
+        print(term::heading(strf("%-17s", t.name.c_str())) + " " + t.description + "\n");
     }
 }
 
@@ -600,7 +613,7 @@ void print_status(const agent::Agent& ag, const TerminalObserver& obs) {
     const LlmSettings& llm = ag.config().llm;
     const double fraction = st.budget_chars ? static_cast<double>(st.context_chars) / static_cast<double>(st.budget_chars) : 0.0;
     const auto row = [](const char* name, const std::string& value) {
-        print(term::bold(strf("%-10s", name)) + " " + value + "\n");
+        print(term::heading(strf("%-10s", name)) + " " + value + "\n");
     };
     row("model", strf("%s %s", llm.provider.c_str(), llm.model.empty() ? "(server default)" : llm.model.c_str()) +
                      term::dim("  tools: " + llm.tool_mode));
@@ -628,12 +641,13 @@ void print_status(const agent::Agent& ag, const TerminalObserver& obs) {
     if (!ag.todos().empty()) row("todo", strf("%zu/%zu done", ag.todos().done(), ag.todos().total()));
     const std::string files = context_files_text(ag.project_context());
     if (!files.empty()) row("context md", files);
+    if (!ag.config().fallback_models.empty()) row("fallback", join(ag.config().fallback_models, ", "));
     row("approval", ag.config().approval);
 }
 
 void print_resumed(const agent::Agent& ag) {
     const agent::AgentStats st = ag.stats();
-    print(term::bold("resumed ") + (ag.session_id().empty() ? std::string("session") : ag.session_id()) +
+    print(term::heading("resumed ") + (ag.session_id().empty() ? std::string("session") : ag.session_id()) +
           strf(": %d prompt(s), %zu message(s), %d tool call(s)\n", st.turns, st.messages, st.tool_calls));
     if (ag.repaired_tool_calls() > 0) {
         print(term::yellow(strf("%d tool call(s) never finished before the session ended; marked interrupted, not re-run",
@@ -667,18 +681,21 @@ std::optional<std::string> ask(const std::string& prompt, bool secret, bool* can
     return std::string(trim(*line));
 }
 
-// A list entry of `sledge login` and /login.
-std::string menu_line(size_t number, const ProviderStatus& st) {
+// A list entry of `sledge login`, /login and the setup wizard (`featured` highlights the providers it recommends,
+// `current` marks the one in use).
+std::string menu_line(size_t number, const ProviderStatus& st, bool featured = false, bool current = false) {
     const ProviderInfo& p = *st.info;
     std::string mark;
     if (st.stored) {
         mark = term::green("[logged in]");
     } else if (st.env_set) {
-        mark = term::cyan("[env: " + p.key_env + "]");
+        mark = term::accent("[env: " + p.key_env + "]");
     } else if (p.auth == AuthKind::None) {
         mark = term::dim("[no sign-in needed]");
     }
-    return strf("%3zu) %-15s ", number, p.name.c_str()) + p.display + (mark.empty() ? std::string() : "  " + mark);
+    const std::string name = strf("%-15s", p.name.c_str());
+    return strf("%3zu)%c", number, current ? '*' : ' ') + (featured ? term::accent(name) : name) + " " + p.display +
+           (mark.empty() ? std::string() : "  " + mark);
 }
 
 // A provider row of `sledge providers` and /providers; `*` marks the active provider.
@@ -696,7 +713,7 @@ std::string provider_row(const ProviderStatus& st, bool active) {
 }
 
 std::string providers_text(const std::string& auth_path, const std::string& active_provider) {
-    std::string out = term::bold("  PROVIDER        AUTH     ENDPOINT") + "\n";
+    std::string out = term::heading("  PROVIDER        AUTH     ENDPOINT") + "\n";
     for (const ProviderStatus& st : provider_statuses(auth_path)) out += provider_row(st, st.info->name == active_provider) + "\n";
     const std::string problem = credentials_file_error(auth_path);
     if (!problem.empty()) out += term::yellow("warning: " + problem) + "\n";
@@ -738,9 +755,10 @@ LoginOutcome login_failed(LoginOutcome out, std::string error) {
 
 // `sledge login` and /login: pick a provider (the menu when `requested` is empty) and sign in to it. GitHub
 // Copilot runs the browser device flow; the API-key providers ask for the key with echo off, then for an optional
-// default model (`url_flag` and `model_flag` answer those questions up front); local servers need nothing.
+// default model (`url_flag` and `model_flag` answer those questions up front, `ask_for_model` false skips it: the setup
+// wizard asks for the model itself); local servers need nothing.
 LoginOutcome run_login(const std::string& auth_path, const std::string& requested, const std::string& url_flag,
-                       const std::string& model_flag) {
+                       const std::string& model_flag, bool ask_for_model = true) {
     LoginOutcome out;
     bool cancelled = false;
     const auto stop = [&] {
@@ -750,7 +768,7 @@ LoginOutcome run_login(const std::string& auth_path, const std::string& requeste
     const std::vector<ProviderStatus> statuses = provider_statuses(auth_path);
     std::string choice = requested;
     if (choice.empty()) {
-        print(term::bold("Sign in to a provider") + term::dim("  (Ctrl+C cancels)") + "\n");
+        print(term::heading("Sign in to a provider") + term::dim("  (Ctrl+C cancels)") + "\n");
         for (size_t i = 0; i < statuses.size(); ++i) print(menu_line(i + 1, statuses[i]) + "\n");
         auto answer = ask("Provider (number or name): ", false, &cancelled);
         if (cancelled || !answer || answer->empty()) return stop();
@@ -782,7 +800,7 @@ LoginOutcome run_login(const std::string& auth_path, const std::string& requeste
     if (existing) cred.default_model = existing->default_model;
     cred.default_model = !model_flag.empty() ? model_flag : cred.default_model;
     const auto ask_model = [&]() {
-        if (!model_flag.empty()) return true;
+        if (!model_flag.empty() || !ask_for_model) return true;
         const std::string keeps = !cred.default_model.empty() ? cred.default_model
                                   : info->default_model.empty() ? std::string("the server's default")
                                                                 : info->default_model;
@@ -794,7 +812,7 @@ LoginOutcome run_login(const std::string& auth_path, const std::string& requeste
 
     if (info->auth == AuthKind::OAuthCopilot || info->auth == AuthKind::OAuthCodex) {
         const auto show_code = [](const DeviceCode& dc) {
-            print("Open " + term::bold(dc.verification_uri) + " and enter code: " + term::bold(dc.user_code) + "\n");
+            print("Open " + term::accent(dc.verification_uri) + " and enter code: " + term::accent(dc.user_code) + "\n");
             print(term::dim("Waiting for you to approve it in the browser (Ctrl+C cancels)...") + "\n");
         };
         bool signed_in = false, login_cancelled = false;
@@ -873,7 +891,7 @@ bool run_logout(const std::string& auth_path, const std::string& requested, std:
             *error = "no saved logins in " + auth_path;
             return false;
         }
-        print(term::bold("Sign out of a provider") + term::dim("  (Ctrl+C cancels)") + "\n");
+        print(term::heading("Sign out of a provider") + term::dim("  (Ctrl+C cancels)") + "\n");
         for (size_t i = 0; i < stored.size(); ++i) {
             const ProviderInfo* p = find_provider(stored[i].provider);
             print(strf("%3zu) %-15s ", i + 1, stored[i].provider.c_str()) + (p ? p->display : std::string()) + "\n");
@@ -950,6 +968,556 @@ void warn_if_signed_out(const std::string& auth_path, const LlmSettings& llm) {
               "\n");
         return;
     }
+}
+
+// ---- settings and guided setup -------------------------------------------------------------------------------------
+
+// The settings that `sledge setup`, `sledge settings`, /setup and /settings change, in force for this process. `cfg` is
+// Env::cfg, or inside a chat the agent's own copy (`ag.mutable_config()`); `ag` and `obs` exist in a chat only, and hold
+// a few settings themselves.
+struct Live {
+    Config& cfg;
+    agent::Agent* ag = nullptr;
+    TerminalObserver* obs = nullptr;
+
+    // A new model: provider, model, reasoning effort or streaming. The agent also rebuilds its client.
+    void set_llm(const LlmSettings& llm) {
+        if (ag) {
+            ag->set_llm(llm);
+        } else {
+            cfg.llm = llm;
+        }
+    }
+    bool thinking() const { return obs ? obs->show_thinking() : cfg.show_thinking; }
+    void set_thinking(bool on) {
+        cfg.show_thinking = on;
+        if (obs) obs->set_show_thinking(on);
+    }
+};
+
+struct SettingInfo {
+    const char* name;     // what `/settings <name> <value>` takes
+    const char* key;      // its key in config.json
+    const char* choices;  // the values it takes, for the list and for mistakes (the themes come from term::)
+};
+
+const SettingInfo kSettings[] = {
+    {"theme", "theme", ""},
+    {"thinking", "show_thinking", "on, off"},
+    {"reasoning", "reasoning_effort", "low, medium, high, xhigh, off"},
+    {"approval", "approval", "ask, auto, deny"},
+    {"fallback", "fallback_models", "provider/model, ...  (clear removes them)"},
+    {"sessions", "save_sessions", "on, off"},
+    {"budget", "context_budget_chars", "characters of conversation kept, 8000 or more"},
+    {"max_turns", "max_turns", "model turns per prompt, 1 to 200"},
+    {"stream", "stream", "on, off"},
+};
+
+std::string setting_choices(const SettingInfo& s) {
+    return std::strcmp(s.name, "theme") == 0 ? join(term::theme_names(), ", ") : std::string(s.choices);
+}
+
+std::string setting_names() {
+    std::vector<std::string> names;
+    for (const SettingInfo& s : kSettings) names.emplace_back(s.name);
+    return join(names, ", ");
+}
+
+// By the name `/settings` uses or the config file's, in any case ("max-turns" and "show_thinking" work too).
+const SettingInfo* find_setting(std::string_view name) {
+    static const std::pair<const char*, const char*> kAliases[] = {
+        {"show_thinking", "thinking"},     {"reasoning_effort", "reasoning"},     {"fallback_models", "fallback"},
+        {"save_sessions", "sessions"},     {"context_budget", "budget"},          {"context_budget_chars", "budget"},
+    };
+    std::string wanted = to_lower(trim(name));
+    std::replace(wanted.begin(), wanted.end(), '-', '_');
+    for (const auto& [alias, canonical] : kAliases) {
+        if (wanted == alias) {
+            wanted = canonical;
+            break;
+        }
+    }
+    for (const SettingInfo& s : kSettings) {
+        if (wanted == s.name) return &s;
+    }
+    return nullptr;
+}
+
+std::optional<bool> parse_switch(std::string_view text) {
+    const std::string v = to_lower(trim(text));
+    if (v == "on" || v == "true" || v == "yes" || v == "y" || v == "1") return true;
+    if (v == "off" || v == "false" || v == "no" || v == "n" || v == "0") return false;
+    return std::nullopt;
+}
+
+std::string on_off(bool on) { return on ? "on" : "off"; }
+
+std::string setting_value(const Live& live, std::string_view name) {
+    const Config& cfg = live.cfg;
+    if (name == "theme") return cfg.theme;
+    if (name == "thinking") return on_off(live.thinking());
+    if (name == "reasoning") return cfg.llm.reasoning_effort.empty() ? std::string("(model default)") : cfg.llm.reasoning_effort;
+    if (name == "approval") return cfg.approval;
+    if (name == "fallback") return cfg.fallback_models.empty() ? std::string("(none)") : join(cfg.fallback_models, ", ");
+    if (name == "sessions") return on_off(cfg.save_sessions);
+    if (name == "budget") return grouped(cfg.context_budget_chars) + " chars";
+    if (name == "max_turns") return std::to_string(cfg.max_turns);
+    if (name == "stream") return on_off(cfg.llm.stream);
+    return std::string();
+}
+
+// Model names as people type them: commas and spaces both separate.
+std::vector<std::string> split_specs(std::string_view text) {
+    std::vector<std::string> out;
+    std::string spec;
+    for (const char c : text) {
+        if (c == ',' || c == ' ' || c == '\t') {
+            if (!spec.empty()) out.push_back(spec);
+            spec.clear();
+        } else {
+            spec.push_back(c);
+        }
+    }
+    if (!spec.empty()) out.push_back(spec);
+    return out;
+}
+
+// "clear", "none", "off" or "-": the answer that empties the list of fallback models.
+bool clears_list(std::string_view text) {
+    const std::string v = to_lower(trim(text));
+    return v == "clear" || v == "none" || v == "off" || v == "-";
+}
+
+// What the fallback `spec` comes to when the agent resolves it (provider and model), or why it cannot be used.
+std::string fallback_target(const Config& cfg, const std::string& spec, bool* usable) {
+    Config probe = cfg;
+    std::string err;
+    *usable = select_model(probe, spec, &err);
+    if (!*usable) return err;
+    return "provider " + probe.llm.provider + ", model " + (probe.llm.model.empty() ? std::string("(server default)") : probe.llm.model);
+}
+
+// Puts one setting in force (the agent hears about it in a chat) and saves it to the config file. False, with `error`,
+// when the value is no good, or when it is in force but could not be saved.
+bool change_setting(Live& live, const SettingInfo& info, std::string_view value, std::string* error) {
+    Config& cfg = live.cfg;
+    const std::string v(trim(value));
+    const std::string name = info.name;
+    const auto bad = [&](std::string message) {
+        *error = std::move(message);
+        return false;
+    };
+    if (v.empty()) return bad("no value given (" + setting_choices(info) + ")");
+    if (name == "theme") {
+        const std::string theme = term::canonical_theme(v);
+        if (theme.empty()) return bad("unknown theme '" + v + "' (use " + join(term::theme_names(), ", ") + ")");
+        cfg.theme = theme;
+        term::set_theme(theme);
+    } else if (name == "thinking") {
+        const auto on = parse_switch(v);
+        if (!on) return bad("use on or off");
+        live.set_thinking(*on);
+    } else if (name == "reasoning") {
+        std::string level = to_lower(v);
+        if (level == "off" || level == "default" || level == "none") level.clear();
+        if (!normalize_reasoning_effort(level)) return bad("use low, medium, high or xhigh (off returns to the model's default)");
+        LlmSettings llm = cfg.llm;
+        llm.reasoning_effort = level;
+        live.set_llm(llm);
+    } else if (name == "approval") {
+        const std::string mode = to_lower(v);
+        if (mode != "ask" && mode != "auto" && mode != "deny") return bad("use ask, auto or deny");
+        cfg.approval = mode;
+    } else if (name == "fallback") {
+        const std::vector<std::string> specs = clears_list(v) ? std::vector<std::string>() : split_specs(v);
+        if (specs.empty() && !clears_list(v)) return bad("name a model, such as openai/gpt-5-mini or local (clear removes them)");
+        for (const std::string& spec : specs) {
+            bool usable = false;
+            const std::string target = fallback_target(cfg, spec, &usable);
+            if (!usable) return bad("fallback " + spec + ": " + target);
+        }
+        cfg.fallback_models = specs;
+    } else if (name == "sessions") {
+        const auto on = parse_switch(v);
+        if (!on) return bad("use on or off");
+        if (live.ag && *on != live.ag->sessions_enabled()) {
+            live.ag->enable_sessions(*on ? agent::default_sessions_dir() : std::string());  // saving starts or stops here
+        }
+        cfg.save_sessions = *on;
+    } else if (name == "budget") {
+        const auto n = parse_int(v);
+        if (!n || *n < 8000) return bad("the budget is a number of characters, 8000 or more");
+        cfg.context_budget_chars = static_cast<size_t>(*n);
+    } else if (name == "max_turns") {
+        const auto n = parse_int(v);
+        if (!n || *n < 1 || *n > 200) return bad("max_turns is a whole number from 1 to 200");
+        cfg.max_turns = static_cast<int>(*n);
+    } else if (name == "stream") {
+        const auto on = parse_switch(v);
+        if (!on) return bad("use on or off");
+        LlmSettings llm = cfg.llm;
+        llm.stream = *on;
+        live.set_llm(llm);
+    }
+    std::string save_error;
+    if (!save_config(cfg, config_file_path(cfg), &save_error, {info.key})) {
+        return bad("changed for this session, but not saved: " + save_error);
+    }
+    return true;
+}
+
+void print_settings(const Live& live) {
+    const Config& cfg = live.cfg;
+    print(term::heading("Settings") + term::dim("  /settings <name> <value> changes one and saves it to " + config_file_path(cfg)) + "\n");
+    size_t number = 0;
+    for (const SettingInfo& s : kSettings) {
+        print(strf("%3zu) ", ++number) + term::heading(strf("%-10s", s.name)) + strf(" %-18s", setting_value(live, s.name).c_str()) + " " +
+              term::dim(setting_choices(s)) + "\n");
+    }
+    const LlmSettings& llm = cfg.llm;
+    print("     " + term::heading(strf("%-10s", "model")) +
+          strf(" %s %s", llm.provider.c_str(), llm.model.empty() ? "(server default)" : llm.model.c_str()) +
+          term::dim("  /model switches it for this chat, /setup saves a default") + "\n");
+}
+
+// In a terminal, after the list: pick a setting by number or name and type its new value, until Enter.
+void settings_menu(Live& live) {
+    const size_t count = sizeof(kSettings) / sizeof(kSettings[0]);
+    bool cancelled = false;
+    while (true) {
+        const auto which = ask("Change which setting? (number or name, Enter to finish): ", false, &cancelled);
+        if (cancelled || !which || which->empty()) return;
+        const SettingInfo* info = nullptr;
+        if (which->find_first_not_of("0123456789") == std::string::npos) {
+            const auto n = parse_int(*which);
+            if (n && *n >= 1 && static_cast<size_t>(*n) <= count) info = &kSettings[*n - 1];
+        } else {
+            info = find_setting(*which);
+        }
+        if (!info) {
+            print(term::red("there is no setting '" + *which + "'") + "\n");
+            continue;
+        }
+        const auto value = ask(strf("%s (%s) [%s]: ", info->name, setting_choices(*info).c_str(), setting_value(live, info->name).c_str()),
+                               false, &cancelled);
+        if (cancelled || !value) return;
+        if (value->empty()) continue;
+        std::string err;
+        if (change_setting(live, *info, *value, &err)) {
+            print(term::green("saved ") + strf("%s: %s", info->name, setting_value(live, info->name).c_str()) + "\n");
+        } else {
+            print(term::red(err) + "\n");
+        }
+    }
+}
+
+// `/settings` and `sledge settings`. No arguments: list the settings (and, in a terminal, offer to change one). A name:
+// show that setting. A name and a value: change it and save it. False, with `error`, when something was wrong.
+bool run_settings(Live& live, const std::vector<std::string>& args, std::string* error) {
+    if (args.empty()) {
+        print_settings(live);
+        if (term::stdin_is_tty()) settings_menu(live);
+        return true;
+    }
+    const SettingInfo* info = find_setting(args[0]);
+    if (!info) {
+        *error = "there is no setting '" + args[0] + "' (" + setting_names() + ")";
+        return false;
+    }
+    if (args.size() == 1) {
+        print(strf("%s: %s", info->name, setting_value(live, info->name).c_str()) + term::dim("  (" + setting_choices(*info) + ")") + "\n");
+        return true;
+    }
+    std::string value;
+    for (size_t i = 1; i < args.size(); ++i) value += (i > 1 ? " " : "") + args[i];
+    if (!change_setting(live, *info, value, error)) return false;
+    print(strf("%s: %s", info->name, setting_value(live, info->name).c_str()) +
+          term::dim("  (saved to " + config_file_path(live.cfg) + ")") + "\n");
+    return true;
+}
+
+// `/fallback`: show the models that take over when the main one fails, add one, or clear them.
+bool run_fallback(Live& live, const std::vector<std::string>& args, std::string* error) {
+    const SettingInfo* info = find_setting("fallback");
+    const std::string sub = args.empty() ? std::string() : to_lower(args[0]);
+    if (sub.empty()) {
+        print("fallback: " + setting_value(live, "fallback") + "\n");
+        print(term::dim("/fallback add <provider/model | profile> adds one, /fallback clear removes them; they are tried in order when " "the main model fails") + "\n");
+        return true;
+    }
+    std::string value;
+    if (sub == "clear") {
+        value = "clear";
+    } else if (sub == "add" && args.size() > 1) {
+        std::vector<std::string> list = live.cfg.fallback_models;
+        for (size_t i = 1; i < args.size(); ++i) {
+            for (const std::string& spec : split_specs(args[i])) {
+                if (std::find(list.begin(), list.end(), spec) == list.end()) list.push_back(spec);
+            }
+        }
+        value = join(list, ", ");
+    } else {
+        *error = "usage: /fallback [add <provider/model> | clear]";
+        return false;
+    }
+    if (!change_setting(live, *info, value, error)) return false;
+    print("fallback: " + setting_value(live, "fallback") + term::dim("  (saved to " + config_file_path(live.cfg) + ")") + "\n");
+    for (const std::string& spec : live.cfg.fallback_models) {
+        bool usable = false;
+        print(term::dim("  " + spec + ": " + fallback_target(live.cfg, spec, &usable)) + "\n");
+    }
+    return true;
+}
+
+struct SetupOutcome {
+    bool saved = false;
+    bool cancelled = false;
+    std::string error;  // why the settings were not saved
+};
+
+// Asks `prompt` until `problem` has nothing to say about the answer (it returns "" for a good one, else what is wrong),
+// three tries at most. Enter, the end of input and too many bad answers all leave the answer empty: keep what there is.
+// `*cancelled` is set by Ctrl+C.
+std::string ask_until(const std::string& prompt, const std::function<std::string(const std::string&)>& problem, bool* cancelled) {
+    for (int tries = 0; tries < 3; ++tries) {
+        const auto answer = ask(prompt, false, cancelled);
+        if (*cancelled || !answer || answer->empty()) return std::string();
+        const std::string why = problem(*answer);
+        if (why.empty()) return *answer;
+        print(term::red(why) + "\n");
+    }
+    return std::string();
+}
+
+// A theme by its number in the menu or by name; empty when it is neither.
+std::string resolve_theme(const std::string& answer) {
+    const std::vector<std::string>& names = term::theme_names();
+    if (answer.find_first_not_of("0123456789") == std::string::npos) {
+        const auto n = parse_int(answer);
+        return n && *n >= 1 && static_cast<size_t>(*n) <= names.size() ? names[static_cast<size_t>(*n - 1)] : std::string();
+    }
+    return term::canonical_theme(answer);
+}
+
+// A provider by its number in `statuses` or by name or alias; null when it is neither.
+const ProviderInfo* resolve_provider(const std::string& answer, const std::vector<ProviderStatus>& statuses) {
+    if (answer.find_first_not_of("0123456789") == std::string::npos) {
+        const auto n = parse_int(answer);
+        if (!n || *n < 1 || static_cast<size_t>(*n) > statuses.size()) return nullptr;
+        return statuses[static_cast<size_t>(*n - 1)].info;
+    }
+    return find_provider(answer);
+}
+
+// "1", "2", "ask", "auto" or "deny" as an approval mode; empty for anything else.
+std::string resolve_approval(const std::string& answer) {
+    const std::string v = to_lower(trim(answer));
+    if (v == "1") return "ask";
+    if (v == "2") return "auto";
+    return v == "ask" || v == "auto" || v == "deny" ? v : std::string();
+}
+
+// Up to ten of the provider's models to offer: its default first, then the ones that can be chat models (the lists of
+// OpenAI and others hold embedding, speech and image models too).
+std::vector<std::string> model_choices(const agent::ModelList& list, const std::string& default_model) {
+    static const char* const kNotChat[] = {"embed", "whisper", "tts", "dall-e", "image", "moderation", "audio",
+                                           "realtime", "transcribe", "babbage", "davinci", "rerank"};
+    std::vector<std::string> out;
+    const auto add = [&](const std::string& id) {
+        if (out.size() < 10 && std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
+    };
+    for (const agent::ModelInfo& m : list.models) {
+        if (m.id == default_model) add(m.id);
+    }
+    for (const agent::ModelInfo& m : list.models) {
+        const std::string lower = to_lower(m.id);
+        const bool other = std::any_of(std::begin(kNotChat), std::end(kNotChat), [&](const char* w) { return contains(lower, w); });
+        if (!other) add(m.id);
+    }
+    return out;
+}
+
+// The guided setup: theme and thinking, provider (signing in when it needs it), model, fallback models and the approval
+// mode. What was answered goes into the config file (only those settings) and into force at once. Ctrl+C anywhere
+// cancels it with nothing saved; Enter keeps the value in [brackets].
+SetupOutcome run_setup(Live& live) {
+    SetupOutcome out;
+    Config& cfg = live.cfg;
+    bool cancelled = false;
+    const std::string path = config_file_path(cfg);
+    const auto stop = [&] {
+        term::set_theme(cfg.theme);  // a theme picked a moment ago is not in force after all
+        out.cancelled = true;
+        return out;
+    };
+
+    print(term::heading("Sledge setup") + term::dim("  Enter keeps what is in [brackets], Ctrl+C cancels") + "\n");
+
+    // 1. The look: each theme drawn in its own colors.
+    print("\n" + term::heading("1/5  Look") + "\n");
+    const std::vector<std::string>& theme_list = term::theme_names();
+    const std::string in_force = term::theme_name();
+    for (size_t i = 0; i < theme_list.size(); ++i) {
+        term::set_theme(theme_list[i]);
+        print(strf("%3zu) ", i + 1) + term::heading(strf("%-14s", theme_list[i].c_str())) + term::accent("> prompt") + "  " +
+              term::green("ok") + "  " + term::yellow("warning") + "  " + term::red("error") + "  " + term::dim("secondary") + "\n");
+    }
+    term::set_theme(in_force);
+    std::string theme = cfg.theme;
+    std::string answer = ask_until("Theme [" + theme + "]: ", [](const std::string& text) {
+        return resolve_theme(text).empty() ? std::string("pick a number from the list, or a theme name") : std::string();
+    }, &cancelled);
+    if (cancelled) return stop();
+    if (!answer.empty()) theme = resolve_theme(answer);
+    term::set_theme(theme);  // the rest of the questions already look the way it was chosen
+    bool thinking = live.thinking();
+    {
+        const auto reply = ask(std::string("Show the model's thinking while it works? [") + (thinking ? "Y/n" : "y/N") + "]: ", false, &cancelled);
+        if (cancelled) return stop();
+        if (reply) {
+            if (const auto on = parse_switch(*reply)) thinking = *on;
+        }
+    }
+
+    // 2. The provider, and signing in to it.
+    print("\n" + term::heading("2/5  AI provider") + "\n");
+    std::vector<ProviderStatus> statuses = provider_statuses(cfg.auth_path);
+    const auto recommended = [](const std::string& name) {
+        for (const char* r : {"github-copilot", "openai-codex", "anthropic", "openai", "gemini", "openrouter", "local"}) {
+            if (name == r) return true;
+        }
+        return false;
+    };
+    for (size_t i = 0; i < statuses.size(); ++i) {
+        const std::string& name = statuses[i].info->name;
+        print(menu_line(i + 1, statuses[i], recommended(name), name == cfg.llm.provider) + "\n");
+    }
+    print(term::dim("github-copilot and openai-codex sign in with a code you enter in a browser; the others take an API key") + "\n");
+    std::string provider = cfg.llm.provider;
+    answer = ask_until("Provider (number or name) [" + provider + "]: ", [&](const std::string& text) {
+        return resolve_provider(text, statuses) ? std::string() : std::string("pick a number from the list, or a provider name");
+    }, &cancelled);
+    if (cancelled) return stop();
+    if (!answer.empty()) provider = resolve_provider(answer, statuses)->name;
+    const ProviderInfo* info = find_provider(provider);
+    if (!info) info = find_provider("local");
+    provider = info->name;
+    const auto status = std::find_if(statuses.begin(), statuses.end(), [&](const ProviderStatus& s) { return s.info == info; });
+    if (info->auth == AuthKind::None) {
+        print(term::dim(info->display + " runs on this device and needs no sign-in") + "\n");
+    } else if (status != statuses.end() && status->auth != "none") {
+        print(term::dim("already signed in to " + info->display + (status->auth == "env" ? " ($" + info->key_env + ")" : std::string())) + "\n");
+    } else {
+        const LoginOutcome login = run_login(cfg.auth_path, info->name, std::string(), std::string(), false);
+        if (login.cancelled) {
+            g_interrupted.store(false);  // only the sign-in was cancelled
+            print(term::yellow("(sign-in cancelled)") + term::dim("  /login " + info->name + " signs in later") + "\n");
+        } else if (!login.ok) {
+            print(term::red("error: " + login.error) + term::dim("  /login " + info->name + " signs in later") + "\n");
+        }
+    }
+
+    // 3. The model: what the provider offers, when it says.
+    print("\n" + term::heading("3/5  Model") + "\n");
+    Config chosen = cfg;  // what the chosen provider would be, for listing its models and resolving fallbacks
+    select_provider(chosen, provider, std::string());
+    const std::string default_model = chosen.llm.model;
+    const std::string current_model = provider == cfg.llm.provider ? cfg.llm.model : default_model;
+    print(term::dim("asking " + provider + " for its models...") + "\n");
+    const agent::ModelList list = agent::fetch_provider_models(chosen.llm, &g_interrupted);
+    if (list.error == "cancelled") return stop();
+    std::vector<std::string> choices;
+    if (list.ok) {
+        choices = model_choices(list, default_model);
+        for (size_t i = 0; i < choices.size(); ++i) {
+            print(strf("%3zu) ", i + 1) + choices[i] + (choices[i] == default_model ? term::dim("  (default)") : std::string()) + "\n");
+        }
+        if (list.models.size() > choices.size()) {
+            print(term::dim(strf("     and %zu more; /models lists them all", list.models.size() - choices.size())) + "\n");
+        }
+    } else {
+        print(term::dim("could not list the models (" + preview(list.error, 120) + "); type a model id, or Enter") + "\n");
+    }
+    std::string model = current_model;
+    {
+        const auto reply = ask("Model (number or id) [" + (current_model.empty() ? std::string("provider default") : current_model) + "]: ",
+                               false, &cancelled);
+        if (cancelled) return stop();
+        if (reply && !reply->empty()) {
+            model = *reply;
+            if (reply->find_first_not_of("0123456789") == std::string::npos) {
+                const auto n = parse_int(*reply);
+                if (n && *n >= 1 && static_cast<size_t>(*n) <= choices.size()) model = choices[static_cast<size_t>(*n - 1)];
+            }
+        }
+    }
+    if (model == default_model) model.clear();  // the provider's own default is not worth pinning in the file
+
+    // 4. Fallback models.
+    print("\n" + term::heading("4/5  Fallback model") + "\n");
+    print(term::dim("Takes over automatically when the main model fails: rate limit, server error or no connection") + "\n");
+    statuses = provider_statuses(cfg.auth_path);  // a sign-in just now counts
+    std::vector<std::string> ready;
+    for (const ProviderStatus& s : statuses) {
+        if (s.info->name != provider && (s.stored || s.env_set || s.info->auth == AuthKind::None)) ready.push_back(s.info->name);
+    }
+    if (!ready.empty()) print("Ready to use: " + join(ready, ", ") + term::dim("  (or provider/model, such as openai/gpt-5-mini)") + "\n");
+    std::vector<std::string> fallbacks = cfg.fallback_models;
+    answer = ask_until("Fallback, comma separated, - for none [" + (fallbacks.empty() ? std::string("none") : join(fallbacks, ", ")) + "]: ",
+                       [&](const std::string& text) {
+                           if (clears_list(text)) return std::string();
+                           for (const std::string& spec : split_specs(text)) {
+                               bool usable = false;
+                               const std::string target = fallback_target(chosen, spec, &usable);
+                               if (!usable) return spec + ": " + target;
+                           }
+                           return std::string();
+                       },
+                       &cancelled);
+    if (cancelled) return stop();
+    if (!answer.empty()) fallbacks = clears_list(answer) ? std::vector<std::string>() : split_specs(answer);
+
+    // 5. Approvals.
+    print("\n" + term::heading("5/5  Tool approval") + "\n");
+    print("  1) ask   confirm shell commands and file writes before they run\n");
+    print("  2) auto  run them without asking\n");
+    std::string approval = cfg.approval;
+    answer = ask_until("Approval [" + approval + "]: ", [](const std::string& text) {
+        return resolve_approval(text).empty() ? std::string("use 1, 2, ask, auto or deny") : std::string();
+    }, &cancelled);
+    if (cancelled) return stop();
+    if (!answer.empty()) approval = resolve_approval(answer);
+
+    // Save what was asked, and nothing else of what is in force.
+    Config saved = cfg;
+    saved.theme = theme;
+    saved.show_thinking = thinking;
+    saved.fallback_models = fallbacks;
+    saved.approval = approval;
+    saved.llm.provider = provider;
+    saved.llm.model = model;
+    saved.profile.clear();
+    out.saved = save_config(saved, path, &out.error,
+                            {"theme", "show_thinking", "fallback_models", "approval", "provider", "model", "profile"});
+
+    // ...and put it in force now, saved or not.
+    cfg.theme = theme;
+    term::set_theme(theme);
+    live.set_thinking(thinking);
+    cfg.fallback_models = fallbacks;
+    cfg.approval = approval;
+    Config next = cfg;
+    select_provider(next, provider, model);
+    live.set_llm(next.llm);
+    cfg.profile.clear();
+
+    print("\n");
+    print(out.saved ? term::green("Saved") + term::dim("  " + path) : term::red("Not saved: " + out.error)) ;
+    print("\n");
+    print(strf("  theme %s, thinking %s, model %s %s, fallback %s, approval %s\n", theme.c_str(), on_off(thinking).c_str(),
+               next.llm.provider.c_str(), next.llm.model.empty() ? "(server default)" : next.llm.model.c_str(),
+               fallbacks.empty() ? "none" : join(fallbacks, ", ").c_str(), approval.c_str()));
+    return out;
 }
 
 // Where a skill or prompt template came from, for /skills and /prompts.
@@ -1160,7 +1728,7 @@ bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, Term
             if (!b.ok) {
                 print(term::red(b.error) + "\n");
             } else {
-                print(term::bold("branched ") + b.session_id +
+                print(term::heading("branched ") + b.session_id +
                       strf(" from %s at turn %d of %d", b.parent_id.c_str(), b.branch_point, b.parent_turns) +
                       (b.label.empty() ? std::string() : "  [" + b.label + "]") + "\n");
                 print(term::dim(strf("%zu message(s) copied. You are on the branch now; /tree shows the branches and "
@@ -1195,7 +1763,7 @@ bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, Term
                   "\n");
         }
         for (const tools::ExtensionInfo& e : extensions) {
-            print(term::bold(strf("%-20s", e.name.c_str())) + " " + e.description + term::dim("  (" + e.source + ")") + "\n");
+            print(term::heading(strf("%-20s", e.name.c_str())) + " " + e.description + term::dim("  (" + e.source + ")") + "\n");
             if (!e.tools.empty()) {
                 std::vector<std::string> shown;
                 for (const std::string& name : e.tools) {
@@ -1222,7 +1790,7 @@ bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, Term
                             "with `name:` and `description:` frontmatter, or install a package (sledge pkg install)") + "\n");
         }
         for (const tools::Skill& sk : skills) {
-            print(term::bold(strf("%-20s", sk.name.c_str())) + " " + sk.description +
+            print(term::heading(strf("%-20s", sk.name.c_str())) + " " + sk.description +
                   term::dim(source_label(sk.global, sk.package)) + "\n");
         }
     } else if (cmd == "/prompts") {
@@ -1233,8 +1801,24 @@ bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, Term
                             "or install a package (sledge pkg install)") + "\n");
         }
         for (const tools::PromptTemplate& t : prompts) {
-            print(term::bold(strf("/%-19s", t.name.c_str())) + " " + t.description +
+            print(term::heading(strf("/%-19s", t.name.c_str())) + " " + t.description +
                   term::dim(source_label(t.global, t.package)) + "\n");
+        }
+    } else if (cmd == "/setup") {
+        Live live{ag.mutable_config(), &ag, &obs};
+        const SetupOutcome r = run_setup(live);
+        if (r.cancelled) {
+            print(term::yellow("(setup cancelled; nothing was saved)") + "\n");
+        } else if (!r.saved) {
+            print(term::red("error: the settings are in force for this session but were not saved: " + r.error) + "\n");
+        }
+    } else if (cmd == "/settings" || cmd == "/fallback") {
+        Live live{ag.mutable_config(), &ag, &obs};
+        std::vector<std::string> args;
+        for (size_t i = 1; i < words.size(); ++i) args.emplace_back(words[i]);
+        std::string err;
+        if (!(cmd == "/settings" ? run_settings(live, args, &err) : run_fallback(live, args, &err))) {
+            print(term::red("error: " + err) + "\n");
         }
     } else if (cmd == "/help" || cmd == "/?") {
         print("/status                model, session, context use, turns and tool calls\n"
@@ -1260,6 +1844,10 @@ bool run_slash_command(const std::string& line, agent::Agent& ag, Env& env, Term
               "/lessons [scope]       lessons the agent saved (workspace, global or all)\n"
               "/reflect [focus]       ask the agent to review this session and save lessons and skills\n"
               "/approve ask|auto|deny approval for shell commands and file writes\n"
+              "/setup                 guided setup: theme, sign-in, model, fallback model, approvals (saved to config.json)\n"
+              "/settings [name value] show the settings, or change one and save it: theme, thinking, reasoning, approval,\n"
+              "                       fallback, sessions, budget, max_turns, stream\n"
+              "/fallback [add|clear]  models that take over when the main one fails; add <provider/model> appends one\n"
               "/tools                 list agent tools\n"
               "/skills                list skills (the model loads them with read_skill)\n"
               "/extensions            list executable extensions with their tools and hooks\n"
@@ -1310,9 +1898,9 @@ int cmd_chat(const Cli& cli, Env& env) {
     }
     agent::Agent ag(env.cfg, env.registry, env.shell, env.workspace);
     ag.enable_sessions(env.sessions_dir);
-    TerminalObserver obs(true, env.cfg.show_reasoning);
+    TerminalObserver obs(true, env.cfg.show_thinking);
     const LlmSettings& llm = env.cfg.llm;
-    print(term::bold("Sledge " SLEDGE_VERSION) + term::dim("  " + tools::device_summary(env.shell)) + "\n");
+    print(term::heading("Sledge " SLEDGE_VERSION) + term::dim("  " + tools::device_summary(env.shell)) + "\n");
     print(term::dim(strf("model: %s %s  |  device commands: %s  |  /help for commands", llm.provider.c_str(),
                          llm.model.empty() ? llm.api_url.c_str() : llm.model.c_str(), privilege_name(env.shell.mode()))) +
           "\n");
@@ -1361,7 +1949,7 @@ int cmd_chat(const Cli& cli, Env& env) {
 
     int64_t last_interrupt = 0;
     while (true) {
-        print(term::bold(term::cyan("> ")));
+        print(term::accent("> "));
         g_interrupted.store(false);
         bool interrupted = false;
         auto line = term::read_line(STDIN_FILENO, &interrupted);
@@ -1467,7 +2055,7 @@ int cmd_pkg(const Cli& cli, Env& env) {
             eprint(term::red("error: ") + r.error + "\n");
             return 1;
         }
-        print(term::bold(r.replaced ? "replaced " : "installed ") + r.package.name + term::dim("  " + r.package.dir) + "\n");
+        print(term::heading(r.replaced ? "replaced " : "installed ") + r.package.name + term::dim("  " + r.package.dir) + "\n");
         print("  provides: " + tools::describe_package_contents(r.package) + "\n");
         for (const std::string& s : r.skipped) eprint(term::yellow("  skipped " + s) + "\n");
         if (!r.package.extensions.empty()) {
@@ -1636,7 +2224,7 @@ int cmd_tool(const Cli& cli, Env& env) {
 
 int cmd_config(const Cli& cli, Env& env) {
     const std::string sub = cli.pos.empty() ? "show" : cli.pos[0];
-    const std::string path = env.cfg.config_path.empty() ? default_config_path() : env.cfg.config_path;
+    const std::string path = config_file_path(env.cfg);
     if (sub == "path") {
         print(path + "\n");
         return 0;
@@ -1662,13 +2250,42 @@ int cmd_config(const Cli& cli, Env& env) {
     return 2;
 }
 
+int cmd_setup(const Cli& cli, Env& env) {
+    if (!cli.pos.empty()) {
+        eprint("usage: sledge setup\n");
+        return 2;
+    }
+    Live live{env.cfg};
+    const SetupOutcome r = run_setup(live);
+    if (r.cancelled) {
+        eprint(term::yellow("cancelled; nothing was saved") + "\n");
+        return g_interrupted.load() ? 130 : 1;
+    }
+    if (!r.saved) {
+        eprint(term::red("error: ") + "the settings could not be saved: " + r.error + "\n");
+        return 1;
+    }
+    print(term::dim("`sledge` starts the chat; `sledge settings` changes a setting later, `sledge setup` runs this again") + "\n");
+    return 0;
+}
+
+int cmd_settings(const Cli& cli, Env& env) {
+    Live live{env.cfg};
+    std::string err;
+    if (!run_settings(live, cli.pos, &err)) {
+        eprint(term::red("error: ") + err + "\n");
+        return 1;
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     proc::ignore_sigpipe();
     if (argc >= 2 && std::strcmp(argv[1], "__gpu-probe") == 0) return tools::run_gpu_probe_child();
 
-    Cli cli = parse_cli(argc, argv);
+    Cli cli = parse_cli(argc, argv, term::stdin_is_tty());
     term::init(cli.has("no-color"));
     if (!cli.error.empty()) {
         eprint(term::red("error: ") + cli.error + "\n");
@@ -1701,12 +2318,13 @@ int main(int argc, char** argv) {
         return 2;
     }
     Config cfg = load_config(ov);
+    term::set_theme(cfg.theme);
     if (!cli.get("adb-serial").empty()) cfg.shell.adb_serial = cli.get("adb-serial");
     if (cli.has("unrestricted")) cfg.unrestricted_fs = true;
     for (const std::string& w : cfg.warnings) eprint(term::yellow("warning: ") + w + "\n");
 
-    const std::set<std::string> cancellable = {"fps",   "thermals", "trace", "ask",   "chat", "serve",
-                                               "tool",  "rpc",      "pkg",   "login", "models"};
+    const std::set<std::string> cancellable = {"fps",   "thermals", "trace", "ask",   "chat",  "serve", "tool",
+                                               "rpc",   "pkg",      "login", "models", "setup", "settings"};
     if (cancellable.count(cli.command)) install_interrupt_handler();
 
     // The agent's file tools never see Sledge's own config or its credentials file: they hold API keys and tokens.
@@ -1717,6 +2335,17 @@ int main(int argc, char** argv) {
             {}};
     const std::string& c = cli.command;
     if (c == "ask" || c == "chat" || c == "serve" || c == "tools" || c == "tool" || c == "rpc") load_extensions(env);
+    // The first time, plain `sledge` begins with the guided setup and then goes straight on into the chat.
+    if (cli.bare && c == "chat" && is_first_run(env.cfg)) {
+        Live live{env.cfg};
+        const SetupOutcome r = run_setup(live);
+        if (r.cancelled) {
+            print(term::dim("(setup skipped: /setup runs it any time)") + "\n");
+        } else if (!r.saved) {
+            eprint(term::red("error: ") + "the settings could not be saved: " + r.error + "\n");
+        }
+        print("\n");
+    }
     if (c == "probe") return cmd_probe(cli, env);
     if (c == "fps") return cmd_fps(cli, env);
     if (c == "thermals") return cmd_thermals(cli, env);
@@ -1735,6 +2364,8 @@ int main(int argc, char** argv) {
     if (c == "models") return cmd_models(cli, env);
     if (c == "rpc") return cmd_rpc(cli, env);
     if (c == "config") return cmd_config(cli, env);
+    if (c == "setup") return cmd_setup(cli, env);
+    if (c == "settings") return cmd_settings(cli, env);
     print(kUsage);
     return 2;
 }

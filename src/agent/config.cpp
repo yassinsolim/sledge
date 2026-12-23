@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <filesystem>
 
+#include <sys/stat.h>
+
 #include "agent/auth.hpp"
+#include "core/term.hpp"
 #include "core/util.hpp"
 
 namespace sledge {
@@ -119,6 +122,25 @@ void apply_overrides(LlmSettings& llm, const std::string& provider, const std::s
 // "ignoring ..." message for a reasoning_effort that normalize_reasoning_effort rejected.
 std::string bad_effort_message(const std::string& value) {
     return "unknown reasoning_effort '" + value + "' (use low, medium, high or xhigh)";
+}
+
+// "fallback_models": ["openai/gpt-5-mini", "local"]; one string is a list of one. Blank entries are dropped.
+std::vector<std::string> parse_fallback_models(const json::Value& v, std::vector<std::string>& warnings) {
+    std::vector<std::string> out;
+    const auto add = [&](const json::Value& item) {
+        if (!item.is_string()) {
+            warnings.push_back("ignoring an entry of fallback_models that is not a string");
+            return;
+        }
+        const std::string spec(trim(item.as_string()));
+        if (!spec.empty()) out.push_back(spec);
+    };
+    if (v.is_array()) {
+        for (const json::Value& item : v.as_array()) add(item);
+    } else if (!v.is_null()) {
+        add(v);
+    }
+    return out;
 }
 
 }  // namespace
@@ -310,6 +332,15 @@ bool select_model(Config& cfg, std::string_view spec, std::string* error) {
     return true;
 }
 
+void select_provider(Config& cfg, std::string_view provider, std::string_view model) {
+    LlmSettings llm = cfg.llm;
+    set_provider(llm, provider);
+    llm.model = std::string(trim(model));
+    finalize_llm(llm, cfg.auth_path);
+    cfg.llm = std::move(llm);
+    cfg.profile.clear();
+}
+
 Config load_config(const ConfigOverrides& ov) {
     Config cfg;
     cfg.config_path = !ov.config_path.empty() ? ov.config_path : default_config_path();
@@ -346,7 +377,21 @@ Config load_config(const ConfigOverrides& ov) {
                 cfg.context_budget_chars = static_cast<size_t>(std::max<int64_t>(8000, r.get("context_budget_chars").as_int()));
             }
             if (r.get("system_prompt_extra").is_string()) cfg.system_prompt_extra = r.get("system_prompt_extra").as_string();
-            if (r.get("show_reasoning").is_bool()) cfg.show_reasoning = r.get("show_reasoning").as_bool();
+            if (r.get("show_thinking").is_bool()) {
+                cfg.show_thinking = r.get("show_thinking").as_bool();
+            } else if (r.get("show_reasoning").is_bool()) {
+                cfg.show_thinking = r.get("show_reasoning").as_bool();  // what config files called it before show_thinking
+            }
+            if (r.get("theme").is_string()) {
+                const std::string theme = term::canonical_theme(r.get("theme").as_string());
+                if (theme.empty()) {
+                    cfg.warnings.push_back("unknown theme '" + r.get("theme").as_string() + "' (use " +
+                                           join(term::theme_names(), ", ") + "); using default");
+                } else {
+                    cfg.theme = theme;
+                }
+            }
+            if (r.contains("fallback_models")) cfg.fallback_models = parse_fallback_models(r.get("fallback_models"), cfg.warnings);
             if (r.get("save_sessions").is_bool()) cfg.save_sessions = r.get("save_sessions").as_bool();
             if (r.get("profiles").is_object()) cfg.profiles = r.get("profiles");
             if (r.get("profile").is_string()) requested_profile = r.get("profile").as_string();
@@ -403,6 +448,118 @@ Config load_config(const ConfigOverrides& ov) {
     return cfg;
 }
 
+std::string config_file_path(const Config& cfg) { return cfg.config_path.empty() ? default_config_path() : cfg.config_path; }
+
+bool is_first_run(const Config& cfg) {
+    return !path_exists(config_file_path(cfg)) && (cfg.auth_path.empty() || !path_exists(cfg.auth_path));
+}
+
+namespace {
+
+// The settings save_config() can write, under the names the file has for them.
+constexpr const char* kSavedKeys[] = {
+    "theme",         "show_thinking", "fallback_models", "approval", "max_turns",  "context_budget_chars",
+    "save_sessions", "stream",        "reasoning_effort", "provider", "model",     "profile",
+};
+
+// The file keys that only make sense for the provider they were written for.
+constexpr const char* kProviderKeys[] = {"api_url", "api_key", "api_key_env", "tool_mode", "temperature", "headers"};
+
+// The provider a config file selects: the one it names, else the one its endpoint belongs to, else the local server.
+std::string provider_of_file(const json::Value& root) {
+    if (root.get("provider").is_string() && !trim(root.get("provider").as_string()).empty()) {
+        return canonical_provider(root.get("provider").as_string());
+    }
+    const std::string url = root.get("api_url").is_string() ? root.get("api_url").as_string() : std::string();
+    return url.empty() ? std::string("local") : infer_provider(url);
+}
+
+// Sets `key` to `value`, or removes it when `keep` is false.
+void set_or_erase(json::Value& root, const char* key, bool keep, json::Value value) {
+    if (keep) {
+        root.set(key, std::move(value));
+    } else {
+        root.erase(key);
+    }
+}
+
+}  // namespace
+
+bool save_config(const Config& cfg, const std::string& path, std::string* error, const std::vector<std::string>& keys) {
+    const auto fail = [&](std::string message) {
+        if (error) *error = std::move(message);
+        return false;
+    };
+    for (const std::string& key : keys) {
+        if (std::find(std::begin(kSavedKeys), std::end(kSavedKeys), key) == std::end(kSavedKeys)) {
+            return fail("not a setting that is saved: " + key);
+        }
+    }
+    const auto wanted = [&](const char* key) { return keys.empty() || std::find(keys.begin(), keys.end(), key) != keys.end(); };
+
+    // A config file that is a symbolic link (a dotfiles repository) is written through, not replaced by a plain file.
+    std::string target = path;
+    std::error_code ec;
+    if (std::filesystem::is_symlink(path, ec)) {
+        const std::filesystem::path resolved = std::filesystem::weakly_canonical(path, ec);
+        if (!ec) target = resolved.string();
+    }
+
+    json::Value root = json::Value::object();
+    if (auto text = read_text_file(target, 1u << 20)) {
+        if (!trim(*text).empty()) {
+            json::ParseError parse_error;
+            json::ParseOptions options;
+            options.allow_comments = true;
+            options.allow_trailing_commas = true;
+            auto parsed = json::parse(*text, &parse_error, options);
+            if (!parsed || !parsed->is_object()) {
+                return fail(target + " is not a JSON object (" + (parsed ? std::string("another type") : parse_error.to_string()) +
+                            "); fix or delete it");
+            }
+            root = std::move(*parsed);
+        }
+    } else if (path_exists(target)) {
+        return fail("cannot read " + target);
+    }
+
+    if (wanted("theme")) root.set("theme", cfg.theme);
+    if (wanted("show_thinking")) {
+        root.set("show_thinking", cfg.show_thinking);
+        root.erase("show_reasoning");  // its name in older files
+    }
+    if (wanted("fallback_models")) {
+        json::Value list = json::Value::array();
+        for (const std::string& spec : cfg.fallback_models) list.push_back(spec);
+        set_or_erase(root, "fallback_models", !cfg.fallback_models.empty(), std::move(list));
+    }
+    if (wanted("approval")) root.set("approval", cfg.approval);
+    if (wanted("max_turns")) root.set("max_turns", cfg.max_turns);
+    if (wanted("context_budget_chars")) root.set("context_budget_chars", static_cast<int64_t>(cfg.context_budget_chars));
+    if (wanted("save_sessions")) root.set("save_sessions", cfg.save_sessions);
+    if (wanted("stream")) root.set("stream", cfg.llm.stream);
+    if (wanted("reasoning_effort")) {
+        set_or_erase(root, "reasoning_effort", !cfg.llm.reasoning_effort.empty(), cfg.llm.reasoning_effort);
+    }
+    if (wanted("provider")) {
+        const std::string provider = canonical_provider(cfg.llm.provider);
+        if (!provider.empty() && provider != provider_of_file(root)) {
+            for (const char* key : kProviderKeys) root.erase(key);
+        }
+        set_or_erase(root, "provider", !provider.empty(), provider);
+    }
+    if (wanted("model")) set_or_erase(root, "model", !cfg.llm.model.empty(), cfg.llm.model);
+    if (wanted("profile")) set_or_erase(root, "profile", !cfg.profile.empty(), cfg.profile);
+
+    // A directory made for the file may end up next to credentials (auth.json), so it is private like theirs.
+    const std::string dir = parent_path(target);
+    if (!dir.empty() && !is_directory(dir)) {
+        if (!make_dirs(dir)) return fail("cannot create " + dir);
+        ::chmod(dir.c_str(), 0700);
+    }
+    return write_file_atomic(target, root.dump(2) + "\n", error, 0600);
+}
+
 json::Value config_json(const Config& cfg, bool redact) {
     std::string key = cfg.llm.api_key;
     if (redact && !key.empty()) key = key.size() > 8 ? "****" + key.substr(key.size() - 4) : std::string("****");
@@ -412,6 +569,8 @@ json::Value config_json(const Config& cfg, bool redact) {
     for (const json::Member& m : cfg.profiles.as_object()) profiles.push_back(m.key);
     json::Value warnings = json::Value::array();
     for (const std::string& w : cfg.warnings) warnings.push_back(w);
+    json::Value fallbacks = json::Value::array();
+    for (const std::string& spec : cfg.fallback_models) fallbacks.push_back(spec);
     return json::obj({
         {"config_path", cfg.config_path.empty() ? json::Value() : json::Value(cfg.config_path)},
         {"profile", cfg.profile.empty() ? json::Value() : json::Value(cfg.profile)},
@@ -436,8 +595,10 @@ json::Value config_json(const Config& cfg, bool redact) {
         {"max_turns", cfg.max_turns},
         {"max_tool_output_chars", static_cast<int64_t>(cfg.max_tool_output_chars)},
         {"context_budget_chars", static_cast<int64_t>(cfg.context_budget_chars)},
-        {"show_reasoning", cfg.show_reasoning},
+        {"show_thinking", cfg.show_thinking},
         {"save_sessions", cfg.save_sessions},
+        {"theme", cfg.theme},
+        {"fallback_models", std::move(fallbacks)},
         {"warnings", std::move(warnings)},
     });
 }
@@ -482,6 +643,15 @@ std::string config_template() {
   // Every conversation is appended to ~/.sledge/sessions/<id>.jsonl (list them
   // with `sledge sessions`, continue with `sledge chat --continue`).
   "save_sessions": true,
+  // The terminal's colors: default, nord, amber, mono (no color) or high-contrast.
+  // `sledge setup` walks through the choices; `/settings theme nord` changes it live.
+  "theme": "default",
+  // Show the model's thinking while it works (`/thinking off` folds it).
+  "show_thinking": true,
+  // Models to move to, in order, when the main one fails (rate limit, server error,
+  // no connection). Same names as `/model`: "provider/model", a profile below, or
+  // a provider alone. `/fallback add openai/gpt-5-mini` sets one from chat.
+  // "fallback_models": ["copilot", "local"],
 
   // Switch with `sledge --profile NAME ...` or `/model NAME` in chat. `/model
   // provider/model` (for example `/model github-copilot/gpt-4.1`) needs no profile.

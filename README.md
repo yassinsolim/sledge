@@ -15,6 +15,16 @@ Sledge is developed on an AYN Thor Max (Snapdragon 8 Gen 2, Adreno 740, Android 
 - **Branches, extensions and packages.** `/branch` forks a conversation at any turn and `/tree` draws the family of branches, executable extensions add your own tools and `pre_tool` / `post_tool` hooks written in any language, and `sledge pkg install` brings skills, prompt templates and extensions from a directory or a git repository. `sledge rpc` serves the same agent over standard input and output, one JSON document per line, for editors and scripts.
 - **Dual-screen dashboard.** `sledge serve` puts live thermals, clocks, FPS percentiles and the chat on the Thor's 3.92" bottom screen while the game runs on the 6" top screen.
 
+## Quick Install (One Command, No PC Needed)
+
+On Android (**Termux**), Linux, or macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/yassinsolim/sledge/main/scripts/install.sh | bash
+```
+
+It downloads the prebuilt binary from the latest GitHub release (or builds from source if none matches), then launches the interactive **`sledge setup`** wizard (theme, provider login, model, fallback model, approval mode) and drops you straight into chat. After setup, just type **`sledge`** to start chatting, `/model` to switch models, `/setup` to change providers, `/settings` to tune preferences, or `/fallback` to configure automatic failover models.
+
 ## Contents
 
 - [Architecture](#architecture)

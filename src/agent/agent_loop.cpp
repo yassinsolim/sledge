@@ -19,6 +19,93 @@ size_t history_size(const std::vector<Message>& history) {
     return total;
 }
 
+// The first line of `error`, short enough for a notice.
+std::string brief(std::string_view error) {
+    std::string line(trim(error.substr(0, error.find('\n'))));
+    if (line.size() > 160) line = std::string(utf8_prefix(line, 157)) + "...";
+    return line;
+}
+
+// The models one prompt may be answered by: the configured one, then cfg.fallback_models in order. A fallback is
+// resolved when the first request fails, the way `/model` resolves its argument (a profile, provider/model, a provider
+// alone, or a model of the configured provider), with the credentials of auth.json. Once a fallback has answered, the
+// rest of the prompt's requests start with it, so a provider that is down is not tried again at every tool-calling
+// turn; the next prompt starts with the configured model again.
+class ModelChain {
+public:
+    ModelChain(const Config& cfg, const LlmClient& primary) : cfg_(cfg), primary_(primary) {}
+
+    ChatResult chat(const std::vector<Message>& history, const json::Value& tools, const StreamSink* sink,
+                    const std::atomic<bool>* cancel, AgentObserver& observer) {
+        const auto stopped = [&](const ChatResult& r) { return r.cancelled || (cancel && cancel->load()); };
+        ChatResult first = client(current_)->chat(history, tools, sink, cancel);
+        if (first.error.empty() || stopped(first) || cfg_.fallback_models.empty()) return first;
+
+        resolve(observer);
+        // The model that answered last goes first, then the others in order.
+        std::vector<size_t> order;
+        for (size_t i = 0; i <= fallbacks_.size(); ++i) {
+            if (i != current_ && client(i)) order.push_back(i);
+        }
+        std::string failed_error = brief(first.error);
+        std::vector<std::string> failures = {label(current_) + ": " + failed_error};
+        size_t failed = current_;
+        for (const size_t next : order) {
+            observer.on_notice(label(failed) + " failed (" + failed_error + "); falling back to " + label(next));
+            ChatResult r = client(next)->chat(history, tools, sink, cancel);
+            if (r.error.empty()) {
+                current_ = next;
+                return r;
+            }
+            if (stopped(r)) return r;
+            failed_error = brief(r.error);
+            failures.push_back(label(next) + ": " + failed_error);
+            failed = next;
+        }
+        if (!order.empty()) first.error = join(failures, "; ");
+        return first;
+    }
+
+private:
+    struct Fallback {
+        std::string spec;
+        std::optional<LlmClient> client;  // empty when the spec is unusable, or names the configured model again
+    };
+
+    const LlmClient* client(size_t i) const {
+        if (i == 0) return &primary_;
+        const std::optional<LlmClient>& c = fallbacks_[i - 1].client;
+        return c ? &*c : nullptr;
+    }
+    std::string label(size_t i) const { return i == 0 ? std::string("primary") : fallbacks_[i - 1].spec; }
+
+    void resolve(AgentObserver& observer) {
+        if (resolved_) return;
+        resolved_ = true;
+        const LlmSettings& primary = primary_.settings();
+        for (const std::string& spec : cfg_.fallback_models) {
+            Fallback fb;
+            fb.spec = spec;
+            Config next = cfg_;
+            next.llm = primary;  // a model alone means a model of the provider in use
+            std::string err;
+            if (!select_model(next, spec, &err)) {
+                observer.on_notice("fallback " + spec + " skipped: " + err);
+            } else if (next.llm.provider != primary.provider || next.llm.model != primary.model ||
+                       next.llm.api_url != primary.api_url) {
+                fb.client = LlmClient(next.llm);
+            }
+            fallbacks_.push_back(std::move(fb));
+        }
+    }
+
+    const Config& cfg_;
+    const LlmClient& primary_;
+    std::vector<Fallback> fallbacks_;
+    bool resolved_ = false;
+    size_t current_ = 0;  // 0: the configured model, n: fallbacks_[n - 1]
+};
+
 }  // namespace
 
 CompactionStats compact_history(std::vector<Message>& history, size_t budget_chars, bool trim_all_old_tool_output) {
@@ -345,6 +432,7 @@ RunResult Agent::run(const std::string& user_message, AgentObserver& observer, c
     const json::Value tool_list = registry_.openai_tools();
     const auto cancelled = [&] { return cancel && cancel->load(); };
     std::string last_content;
+    ModelChain models(cfg_, client_);
 
     for (int turn = 1; turn <= cfg_.max_turns; ++turn) {
         res.turns = turn;
@@ -352,7 +440,7 @@ RunResult Agent::run(const std::string& user_message, AgentObserver& observer, c
         observer.on_turn_start(turn);
         StreamSink sink{[&](std::string_view s) { observer.on_content(s); },
                         [&](std::string_view s) { observer.on_reasoning(s); }};
-        ChatResult r = client_.chat(history_, tool_list, &sink, cancel);
+        ChatResult r = models.chat(history_, tool_list, &sink, cancel, observer);
         if (r.prompt_tokens >= 0) last_prompt_tokens_ = r.prompt_tokens;
         if (r.completion_tokens >= 0) last_completion_tokens_ = r.completion_tokens;
         if (r.cancelled || cancelled()) {

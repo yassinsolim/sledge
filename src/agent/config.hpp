@@ -97,8 +97,13 @@ struct Config {
     size_t max_tool_output_chars = 12000;
     size_t context_budget_chars = 160000;
     std::string system_prompt_extra;
-    bool show_reasoning = true;  // whether chat/ask/the dashboard start with the model's thinking visible
-    bool save_sessions = true;   // append every conversation to ~/.sledge/sessions/<id>.jsonl
+    bool show_thinking = true;  // whether chat/ask/the dashboard start with the model's thinking visible
+    bool save_sessions = true;  // append every conversation to ~/.sledge/sessions/<id>.jsonl
+    std::string theme = "default";  // the terminal colors: a name from term::theme_names() (core/term.hpp)
+    // Models to try, in order, when the main one fails (rate limit, server error, no connection): each is what
+    // `/model` takes, "provider/model", a profile name, a provider alone, or a model of the main provider. See
+    // Agent::run().
+    std::vector<std::string> fallback_models;
     std::string config_path;  // the file that was loaded, if any
     std::string auth_path;    // credentials file for stored logins; empty: none (see LlmSettings::auth_path)
     std::string profile;
@@ -124,6 +129,24 @@ struct ConfigOverrides {
 std::string default_config_path();
 Config load_config(const ConfigOverrides& overrides);
 
+// The file `cfg` was loaded from, or default_config_path() when there was none: where saving goes.
+std::string config_file_path(const Config& cfg);
+// True when neither the config file nor the credentials file exists yet: this machine has never been through
+// `sledge setup`.
+bool is_first_run(const Config& cfg);
+// Writes settings of `cfg` into the config file at `path`, creating it (mode 600, in a mode 700 directory when that is
+// new) and replacing it atomically. Everything else in the file (profiles, endpoints, keys this version does not
+// know) stays as it is; comments and trailing commas do not survive, since the file is written back as plain JSON.
+// A file that is not a JSON object is left alone and reported in `error`.
+//
+// `keys` names the settings to write: theme, show_thinking, fallback_models, approval, max_turns,
+// context_budget_chars, save_sessions, stream, reasoning_effort, provider, model and profile; empty means all of them.
+// `/settings` and `sledge setup` pass only what the user changed, so a flag or an environment variable that applies to
+// one run (`--approval auto`, SLEDGE_MODEL) never ends up in the file. Writing "provider" for another provider than the
+// file has also drops the endpoint, key, tool mode, temperature and headers that belonged to the old one.
+bool save_config(const Config& cfg, const std::string& path, std::string* error,
+                 const std::vector<std::string>& keys = {});
+
 // Re-derives cfg.llm from the file settings plus profile `name`.
 bool apply_profile(Config& cfg, std::string_view name, std::string* error);
 
@@ -140,6 +163,11 @@ ModelSpec parse_model_spec(std::string_view spec);
 // model of the current provider. A new provider starts from its own defaults (endpoint, key variable, tool mode,
 // model), as when it is chosen with --provider. False, with `error` set, when `spec` is empty.
 bool select_model(Config& cfg, std::string_view spec, std::string* error);
+// Switches cfg.llm to `provider` and `model` (empty: the provider's default, or the one `sledge login` saved), as
+// --provider and --model do, and never to a profile that happens to have the provider's name, which select_model()
+// would take ("gemini" is a profile of the config template). A different provider starts from its own endpoint, key
+// variable, tool mode and model; the same one keeps the endpoint it has.
+void select_provider(Config& cfg, std::string_view provider, std::string_view model);
 
 // Fills provider-specific defaults: endpoint URL, key variable, tool mode, model. With `auth_path` (agent/auth.hpp's
 // credentials file) the endpoint and model that `sledge login` saved for the provider come before the built-in ones.
