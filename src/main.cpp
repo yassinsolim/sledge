@@ -256,8 +256,9 @@ Agent
 
 Providers
   login [provider] [--api-url URL] [--model NAME]
-                                             sign in: GitHub Copilot or OpenAI Codex (ChatGPT plan; browser code), or an
-                                             API key for Anthropic (sk-ant-api... key or sk-ant-oat... setup-token), OpenAI,
+                                             sign in: GitHub Copilot or OpenAI Codex (ChatGPT plan; browser code),
+                                             Anthropic (Claude Pro/Max browser login, or an sk-ant-api... key or
+                                             sk-ant-oat... setup-token), or an API key for OpenAI,
                                              Gemini, OpenRouter, xAI, DeepSeek, Groq, Mistral, Together, Fireworks,
                                              Cerebras, Moonshot, Z.AI or a custom endpoint. No name: pick from a menu
   logout [provider]                          forget a saved login
@@ -754,7 +755,8 @@ LoginOutcome login_failed(LoginOutcome out, std::string error) {
 }
 
 // `sledge login` and /login: pick a provider (the menu when `requested` is empty) and sign in to it. GitHub
-// Copilot runs the browser device flow; the API-key providers ask for the key with echo off, then for an optional
+// Copilot and OpenAI Codex run the browser device flow, Anthropic offers a Claude Pro/Max browser login (PKCE, at a
+// terminal) next to its API key; the API-key providers ask for the key with echo off, then for an optional
 // default model (`url_flag` and `model_flag` answer those questions up front, `ask_for_model` false skips it: the setup
 // wizard asks for the model itself); local servers need nothing.
 LoginOutcome run_login(const std::string& auth_path, const std::string& requested, const std::string& url_flag,
@@ -810,7 +812,21 @@ LoginOutcome run_login(const std::string& auth_path, const std::string& requeste
         return true;
     };
 
-    if (info->auth == AuthKind::OAuthCopilot || info->auth == AuthKind::OAuthCodex) {
+    // Anthropic: a Claude Pro/Max subscription signs in through the browser, an API key (or setup-token) is typed in. The
+    // question is only asked at a terminal: with input piped in, the key is read as before.
+    bool anthropic_browser = false;
+    if (info->name == "anthropic" && term::stdin_is_tty()) {
+        print("How do you want to sign in to Anthropic?\n"
+              "  1) Claude Pro/Max subscription (browser login, no API key needed)\n"
+              "  2) API key (sk-ant-api... or setup-token)\n");
+        auto method = ask("Method [1]: ", false, &cancelled);
+        if (cancelled) return stop();
+        const std::string picked = method && !method->empty() ? *method : std::string("1");
+        if (picked != "1" && picked != "2") return login_failed(out, "choose 1 or 2 for the sign-in method; nothing was saved");
+        anthropic_browser = picked == "1";
+    }
+
+    if (info->auth == AuthKind::OAuthCopilot || info->auth == AuthKind::OAuthCodex || anthropic_browser) {
         const auto show_code = [](const DeviceCode& dc) {
             print("Open " + term::accent(dc.verification_uri) + " and enter code: " + term::accent(dc.user_code) + "\n");
             print(term::dim("Waiting for you to approve it in the browser (Ctrl+C cancels)...") + "\n");
@@ -824,11 +840,16 @@ LoginOutcome run_login(const std::string& auth_path, const std::string& requeste
             opt.on_code = show_code;
             CopilotLoginResult r = copilot_device_login(auth_path, opt);
             signed_in = r.ok, login_cancelled = r.cancelled, login_error = std::move(r.error), login = std::move(r.credential);
-        } else {
+        } else if (info->auth == AuthKind::OAuthCodex) {
             CodexLoginOptions opt;
             opt.cancel = &g_interrupted;
             opt.on_code = show_code;
             CodexLoginResult r = codex_device_login(auth_path, opt);
+            signed_in = r.ok, login_cancelled = r.cancelled, login_error = std::move(r.error), login = std::move(r.credential);
+        } else {
+            AnthropicLoginOptions opt;
+            opt.cancel = &g_interrupted;
+            AnthropicLoginResult r = anthropic_browser_login(auth_path, opt);
             signed_in = r.ok, login_cancelled = r.cancelled, login_error = std::move(r.error), login = std::move(r.credential);
         }
         if (login_cancelled) return stop();
@@ -1392,7 +1413,7 @@ SetupOutcome run_setup(Live& live) {
         const std::string& name = statuses[i].info->name;
         print(menu_line(i + 1, statuses[i], recommended(name), name == cfg.llm.provider) + "\n");
     }
-    print(term::dim("github-copilot and openai-codex sign in with a code you enter in a browser; the others take an API key") + "\n");
+    print(term::dim("github-copilot and openai-codex sign in with a code you enter in a browser, anthropic with a Claude Pro/Max browser login or a key; the others take an API key") + "\n");
     std::string provider = cfg.llm.provider;
     answer = ask_until("Provider (number or name) [" + provider + "]: ", [&](const std::string& text) {
         return resolve_provider(text, statuses) ? std::string() : std::string("pick a number from the list, or a provider name");

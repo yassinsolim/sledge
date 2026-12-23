@@ -8,6 +8,8 @@
 //   "github-copilot": {"type": "oauth_copilot", "github_token": "ghu_...", "copilot_token": "...",
 //                      "copilot_expires_at": 1766400000, "api_base": "https://api.githubcopilot.com",
 //                      "default_model": "..."}
+//   "anthropic":      {"type": "oauth_anthropic", "access_token": "sk-ant-oat...", "refresh_token": "...",
+//                      "expires_at": 1766400000, "account_id": "...", "default_model": "..."}   (browser login)
 //   "openai-codex":   {"type": "oauth_codex", "access_token": "eyJ...", "refresh_token": "...",
 //                      "expires_at": 1766400000, "account_id": "...", "default_model": "..."}
 //
@@ -19,7 +21,10 @@
 // two tokens: the long-lived GitHub token from the device sign-in, and the Copilot token it is exchanged for, which
 // lasts about half an hour. resolve_auth() renews the latter when it is missing or about to expire, and keeps the
 // renewed token in this file. A ChatGPT subscription login (openai-codex) works the same way with one access token
-// and a refresh token, renewed by resolve_auth() when it is within kCodexRefreshMarginSec of expiring.
+// and a refresh token, renewed by resolve_auth() when it is within kCodexRefreshMarginSec of expiring. A Claude
+// Pro/Max browser login (anthropic, type "oauth_anthropic" with an access token) is renewed the same way when it is
+// within kAnthropicRefreshMarginSec of expiring; an "oauth_anthropic" entry that only has an `api_key` is a setup-token
+// pasted by hand, used as it is.
 #pragma once
 
 #include <atomic>
@@ -50,6 +55,13 @@ constexpr int kCodexRefreshMarginSec = 120;
 // The Codex client version the ChatGPT backend's model list is asked for (GET .../codex/models?client_version=...).
 constexpr const char* kCodexClientVersion = "0.172.0";
 
+// The public OAuth client id of Anthropic's browser sign-in for Claude Pro/Max accounts.
+constexpr const char* kAnthropicClientId = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+constexpr const char* kAnthropicScopes =
+    "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
+// A Claude access token that expires within this many seconds is renewed before it is used.
+constexpr int kAnthropicRefreshMarginSec = 300;
+
 // $SLEDGE_AUTH, else $XDG_CONFIG_HOME/sledge/auth.json, else ~/.config/sledge/auth.json.
 std::string default_auth_path();
 
@@ -57,7 +69,7 @@ std::string default_auth_path();
 
 struct StoredCredential {
     std::string provider;  // canonical name
-    std::string type;      // "api_key", "oauth_copilot" or "oauth_codex"
+    std::string type;      // "api_key", "oauth_copilot", "oauth_codex" or "oauth_anthropic"
     std::string api_key;
     std::string api_url;        // optional: replaces the provider's endpoint (a custom endpoint lives only here)
     std::string default_model;  // optional
@@ -65,13 +77,15 @@ struct StoredCredential {
     std::string copilot_token;  // oauth_copilot: the short-lived Copilot token
     int64_t copilot_expires_at = 0;  // unix seconds
     std::string api_base;            // oauth_copilot: endpoints.api of the token exchange
-    std::string access_token;        // oauth_codex: the bearer token for the ChatGPT backend
-    std::string refresh_token;       // oauth_codex: renews the access token
-    int64_t expires_at = 0;          // oauth_codex: unix seconds the access token expires
-    std::string account_id;          // oauth_codex: chatgpt_account_id, sent as the chatgpt-account-id header
+    std::string access_token;        // oauth_codex, oauth_anthropic: the bearer token
+    std::string refresh_token;       // oauth_codex, oauth_anthropic: renews the access token
+    int64_t expires_at = 0;          // oauth_codex, oauth_anthropic: unix seconds the access token expires
+    std::string account_id;          // oauth_codex: chatgpt_account_id (chatgpt-account-id header); oauth_anthropic: email
 
     bool copilot() const { return type == "oauth_copilot"; }
     bool codex() const { return type == "oauth_codex"; }
+    bool anthropic_oauth() const { return type == "oauth_anthropic"; }
+    // Logins with tokens of their own that are renewed (an oauth_anthropic setup-token is a plain key in `api_key`).
     bool oauth() const { return copilot() || codex(); }
 };
 
@@ -171,6 +185,59 @@ CodexLoginResult codex_device_login(const std::string& auth_path, const CodexLog
 // leaves out is kept). Fails when nothing is saved, the login has no refresh token, or the server refuses.
 CodexLoginResult refresh_codex_token(const std::string& auth_path, const CodexEndpoints& endpoints = {},
                                      const std::atomic<bool>* cancel = nullptr);
+
+// ---- Claude Pro/Max subscription (Anthropic browser login) -------------------------------------------------------------
+
+// SHA-256 of `data`: the 32 raw digest bytes.
+std::string sha256_bytes(std::string_view data);
+// RFC 4648 section 5 base64url without padding.
+std::string base64url_encode(std::string_view bytes);
+// `bytes` random bytes from the system, base64url-encoded.
+std::string random_urlsafe(size_t bytes);
+
+// RFC 7636 PKCE pair: the challenge is base64url(SHA-256(verifier)) (method S256).
+struct Pkce {
+    std::string verifier;
+    std::string challenge;
+};
+Pkce pkce_from_verifier(std::string_view verifier);
+Pkce generate_pkce();  // a verifier of 32 random bytes
+
+// Reads what the user pasted after the browser sign-in: the whole redirect URL
+// (http://localhost:54545/callback?code=ABC&state=XYZ), `ABC#XYZ` (what Anthropic's own page shows) or the bare
+// code `ABC`. A state that comes with it must equal `expected_state` (checked when that is not empty); a URL that
+// carries `error=...` is refused. False with `error` set otherwise.
+bool parse_oauth_code_input(std::string_view input, std::string_view expected_state, std::string* code, std::string* error);
+
+struct AnthropicLoginOptions {
+    AnthropicEndpoints anthropic;
+    // Shows the user where to go: the authorization URL and a line of instructions. Default: prints both to standard
+    // output and tries to open the URL (termux-open-url, open or xdg-open; failure is ignored).
+    std::function<void(const std::string& url, const std::string& instructions)> on_auth;
+    // The descriptor a pasted code or redirect URL is read from while the loopback server waits (`cancel` on a line of
+    // its own gives up); -1: none. At end of input it is simply not watched any more.
+    int input_fd = 0;
+    int64_t timeout_ms = 10 * 60 * 1000;
+    const std::atomic<bool>* cancel = nullptr;  // Ctrl+C
+};
+
+struct AnthropicLoginResult {
+    bool ok = false;
+    bool cancelled = false;
+    std::string error;
+    int http_status = 0;
+    StoredCredential credential;  // what was saved
+};
+// Browser sign-in for a Claude Pro/Max account (OAuth authorization code with PKCE S256): listens on
+// 127.0.0.1:<callback_port> (another free port when it is busy) for the redirect to /callback, shows the
+// authorization URL, accepts the redirect or a pasted code/URL, exchanges the code at `token_url` (JSON body) and saves
+// the tokens to `auth_path` (type "oauth_anthropic", mode 0600).
+AnthropicLoginResult anthropic_browser_login(const std::string& auth_path, const AnthropicLoginOptions& options = {});
+// Renews the saved browser login of "anthropic" with its refresh token at `refresh_url` and saves the new tokens (a
+// refresh token the server leaves out is kept). Fails when nothing is saved, the login has no refresh token, or the
+// server refuses.
+AnthropicLoginResult refresh_anthropic_token(const std::string& auth_path, const AnthropicEndpoints& endpoints = {},
+                                             const std::atomic<bool>* cancel = nullptr);
 
 // ---- what a request needs --------------------------------------------------------------------------------------------
 

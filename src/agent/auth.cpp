@@ -1,12 +1,22 @@
 #include "agent/auth.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <mutex>
+#include <random>
+#include <thread>
 
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
+#include "core/process.hpp"
 #include "core/util.hpp"
 
 namespace sledge {
@@ -95,6 +105,19 @@ void fill_entry(json::Value& entry, const StoredCredential& c) {
             entry.set("copilot_expires_at", c.copilot_expires_at);
         }
         put("api_base", c.api_base);
+    } else if (c.anthropic_oauth()) {
+        // A browser login has tokens; a setup-token pasted by hand has only `api_key`.
+        for (const char* key : kCopilotKeys) entry.erase(key);
+        put("api_key", c.api_key);
+        put("api_url", c.api_url);
+        put("access_token", c.access_token);
+        put("refresh_token", c.refresh_token);
+        if (c.access_token.empty()) {
+            entry.erase("expires_at");
+        } else {
+            entry.set("expires_at", c.expires_at);
+        }
+        put("account_id", c.account_id);
     } else if (c.codex()) {
         entry.erase("api_key");
         entry.erase("api_url");
@@ -415,6 +438,204 @@ ResolvedAuth resolve_codex(const LlmSettings& s, bool force_refresh, const std::
         latest && latest->codex() && latest->access_token != stored->access_token && !latest->access_token.empty() &&
         latest->expires_at - now > kCodexRefreshMarginSec) {
         return finish(latest->access_token, latest->account_id);
+    }
+    r.ok = false;
+    r.error = renewed.error;
+    return r;
+}
+
+
+// ---- Claude Pro/Max (Anthropic browser login) helpers ---------------------------------------------------------------
+
+constexpr uint32_t kSha256K[64] = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+    0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+    0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+    0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+    0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+
+uint32_t rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
+
+void sha256_block(uint32_t h[8], const unsigned char* p) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i) {
+        w[i] = (uint32_t{p[4 * i]} << 24) | (uint32_t{p[4 * i + 1]} << 16) | (uint32_t{p[4 * i + 2]} << 8) | uint32_t{p[4 * i + 3]};
+    }
+    for (int i = 16; i < 64; ++i) {
+        const uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        const uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 64; ++i) {
+        const uint32_t t1 = hh + (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) + ((e & f) ^ (~e & g)) + kSha256K[i] + w[i];
+        const uint32_t t2 = (rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+        hh = g, g = f, f = e, e = d + t1, d = c, c = b, b = a, a = t1 + t2;
+    }
+    h[0] += a, h[1] += b, h[2] += c, h[3] += d, h[4] += e, h[5] += f, h[6] += g, h[7] += hh;
+}
+
+// The OAuth pages the loopback server shows the browser.
+std::string callback_page(const std::string& message) {
+    return "<!doctype html><html><head><meta charset=\"utf-8\"><title>Sledge</title></head>"
+           "<body style=\"font-family:system-ui,sans-serif;max-width:32em;margin:4em auto;text-align:center\">"
+           "<h2>" + message + "</h2></body></html>\n";
+}
+
+// Opens `url` in the default browser without waiting for it: termux-open-url (Termux), open (macOS) or xdg-open. Nothing
+// happens, quietly, when none of them exists.
+void open_in_browser(const std::string& url) {
+    const char* const candidates[] = {"termux-open-url", "open", "xdg-open"};
+    for (const char* name : candidates) {
+        if (std::string(name) == "termux-open-url" && !running_in_termux()) continue;
+        const std::string tool = which(name);
+        if (tool.empty()) continue;
+        proc::Options o;
+        o.timeout_ms = 3000;
+        proc::shell(shell_quote(tool) + " " + shell_quote(url) + " >/dev/null 2>&1 &", o);
+        return;
+    }
+}
+
+// What the loopback server hands over to the waiting login.
+struct CallbackResult {
+    std::mutex mu;
+    bool done = false;
+    std::string code;
+    std::string error;
+};
+
+// 127.0.0.1:<port>/callback, served on a thread of its own for as long as the object lives.
+class LoopbackCallback {
+public:
+    LoopbackCallback(int preferred_port, std::string expected_state) : result_(std::make_shared<CallbackResult>()) {
+        std::shared_ptr<CallbackResult> result = result_;
+        server_.route("GET", "/callback", [result, state = std::move(expected_state)](const http::Request& req, http::ResponseWriter& w) {
+            const std::string code = req.param("code"), got_state = req.param("state"), error = req.param("error");
+            if (!error.empty()) {
+                const std::string description = req.param("error_description");
+                w.send(400, "text/html; charset=utf-8", callback_page("The sign-in was not completed. Go back to Sledge."));
+                std::lock_guard<std::mutex> lock(result->mu);
+                result->error = "the sign-in was refused in the browser: " + error + (description.empty() ? std::string() : " (" + description + ")");
+                result->done = true;
+                return;
+            }
+            if (code.empty() || got_state != state) {
+                w.send(400, "text/html; charset=utf-8", callback_page("This response does not belong to the sign-in Sledge started."));
+                return;
+            }
+            w.send(200, "text/html; charset=utf-8", callback_page("Signed in to Sledge. You can close this tab."));
+            std::lock_guard<std::mutex> lock(result->mu);
+            result->code = code;
+            result->done = true;
+        });
+        std::string ignored;
+        up_ = server_.listen("127.0.0.1", preferred_port, &ignored) || server_.listen("127.0.0.1", 0, &ignored);
+        if (up_) thread_ = std::thread([this] { server_.run(stop_); });
+    }
+    ~LoopbackCallback() {
+        stop_.store(true);
+        if (thread_.joinable()) thread_.join();
+    }
+    LoopbackCallback(const LoopbackCallback&) = delete;
+    LoopbackCallback& operator=(const LoopbackCallback&) = delete;
+
+    bool up() const { return up_; }
+    int port() const { return server_.port(); }
+    // True once the browser came back; `code` or `error` says how.
+    bool take(std::string* code, std::string* error) {
+        std::lock_guard<std::mutex> lock(result_->mu);
+        if (!result_->done) return false;
+        *code = result_->code;
+        *error = result_->error;
+        return true;
+    }
+
+private:
+    std::shared_ptr<CallbackResult> result_;
+    http::Server server_;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+    bool up_ = false;
+};
+
+struct AnthropicTokens {
+    std::string access_token, refresh_token, account_id;
+    int64_t expires_at = 0;
+};
+
+struct AnthropicTokenReply {
+    bool ok = false;
+    bool cancelled = false;
+    int http_status = 0;
+    std::string error;
+    AnthropicTokens tokens;
+};
+
+// POST `url` with a JSON body (authorization_code or refresh_token grant).
+AnthropicTokenReply anthropic_token_request(const std::string& url, const json::Value& body, const std::atomic<bool>* cancel,
+                                            const std::string& what) {
+    AnthropicTokenReply out;
+    const http::Response resp = http::request(
+        "POST", url, {{"Content-Type", "application/json"}, {"Accept", "application/json, text/plain, */*"}}, body.dump(),
+        github_options(cancel));
+    out.http_status = resp.status;
+    if (resp.cancelled) {
+        out.cancelled = true;
+        out.error = "cancelled";
+        return out;
+    }
+    if (!resp.error.empty()) {
+        out.error = "cannot reach Anthropic to " + what + ": " + resp.error;
+        return out;
+    }
+    if (!resp.ok()) {
+        out.error = "Anthropic refused to " + what + " (" + describe_failure(resp) + ")";
+        return out;
+    }
+    auto reply = json_body(resp);
+    if (!reply || reply->get("access_token").as_string().empty()) {
+        out.error = "Anthropic answered the token request without an access token";
+        return out;
+    }
+    AnthropicTokens& t = out.tokens;
+    t.access_token = reply->get("access_token").as_string();
+    t.refresh_token = reply->get("refresh_token").as_string();
+    t.account_id = reply->get("account").get("email_address").as_string();
+    if (t.account_id.empty()) t.account_id = reply->get("account").get("uuid").as_string();
+    t.expires_at = wall_ms() / 1000 + number_or_string(reply->get("expires_in"), 3600);
+    out.ok = true;
+    return out;
+}
+
+ResolvedAuth resolve_anthropic_oauth(const LlmSettings& s, const StoredCredential& stored, bool force_refresh,
+                                     const std::atomic<bool>* cancel) {
+    ResolvedAuth r;
+    r.source = "auth.json";
+    r.anthropic_oauth = true;
+    const int64_t now = wall_ms() / 1000;
+    const auto finish = [&](const std::string& token) {
+        r.api_key = token;
+        return r;
+    };
+    const bool stale = stored.access_token.empty() || stored.expires_at - now <= kAnthropicRefreshMarginSec;
+    if (!force_refresh && !stale) return finish(stored.access_token);
+    if (stored.refresh_token.empty()) {
+        // Nothing to renew it with, but a token that has not expired yet still works.
+        if (!force_refresh && !stored.access_token.empty() && stored.expires_at > now) return finish(stored.access_token);
+        r.ok = false;
+        r.error = "the saved Claude token has expired and there is no refresh token to renew it: run `sledge login anthropic`";
+        return r;
+    }
+    const AnthropicLoginResult renewed = refresh_anthropic_token(s.auth_path, s.anthropic_endpoints, cancel);
+    if (renewed.ok) return finish(renewed.credential.access_token);
+    // Another sledge process may have renewed it first (refresh tokens are single-use): use what it saved.
+    if (auto latest = load_credential(s.auth_path, "anthropic");
+        latest && latest->anthropic_oauth() && !latest->access_token.empty() && latest->access_token != stored.access_token &&
+        latest->expires_at - now > kAnthropicRefreshMarginSec) {
+        return finish(latest->access_token);
     }
     r.ok = false;
     r.error = renewed.error;
@@ -806,6 +1027,274 @@ CodexLoginResult refresh_codex_token(const std::string& auth_path, const CodexEn
     return out;
 }
 
+// ---- Claude Pro/Max subscription (Anthropic browser login) -------------------------------------------------------------
+
+std::string sha256_bytes(std::string_view data) {
+    uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    const auto* p = reinterpret_cast<const unsigned char*>(data.data());
+    const size_t full = data.size() / 64;
+    for (size_t i = 0; i < full; ++i) sha256_block(h, p + 64 * i);
+    // The last partial block, the 0x80 marker and the bit length fit in one or two more blocks.
+    unsigned char tail[128] = {};
+    const size_t rest = data.size() - full * 64;
+    if (rest > 0) std::memcpy(tail, p + full * 64, rest);
+    tail[rest] = 0x80;
+    const size_t tail_len = rest < 56 ? 64 : 128;
+    const uint64_t bits = static_cast<uint64_t>(data.size()) * 8;
+    for (int i = 0; i < 8; ++i) tail[tail_len - 1 - i] = static_cast<unsigned char>(bits >> (8 * i));
+    sha256_block(h, tail);
+    if (tail_len == 128) sha256_block(h, tail + 64);
+    std::string out(32, '\0');
+    for (int i = 0; i < 8; ++i) {
+        for (int j = 0; j < 4; ++j) out[static_cast<size_t>(4 * i + j)] = static_cast<char>(h[i] >> (24 - 8 * j));
+    }
+    return out;
+}
+
+std::string base64url_encode(std::string_view bytes) {
+    static const char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    std::string out;
+    out.reserve((bytes.size() * 4 + 2) / 3);
+    uint32_t acc = 0;
+    int bits = 0;
+    for (const char ch : bytes) {
+        acc = (acc << 8) | static_cast<unsigned char>(ch);
+        bits += 8;
+        while (bits >= 6) {
+            bits -= 6;
+            out.push_back(kAlphabet[(acc >> bits) & 63]);
+        }
+    }
+    if (bits > 0) out.push_back(kAlphabet[(acc << (6 - bits)) & 63]);
+    return out;
+}
+
+std::string random_urlsafe(size_t bytes) {
+    std::string raw(bytes, '\0');
+    size_t got = 0;
+    const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        while (got < bytes) {
+            const ssize_t n = ::read(fd, &raw[got], bytes - got);
+            if (n > 0) {
+                got += static_cast<size_t>(n);
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        ::close(fd);
+    }
+    if (got < bytes) {
+        std::random_device rd;
+        for (; got < bytes; ++got) raw[got] = static_cast<char>(rd() & 0xFF);
+    }
+    return base64url_encode(raw);
+}
+
+Pkce pkce_from_verifier(std::string_view verifier) {
+    return Pkce{std::string(verifier), base64url_encode(sha256_bytes(verifier))};
+}
+
+Pkce generate_pkce() { return pkce_from_verifier(random_urlsafe(32)); }
+
+bool parse_oauth_code_input(std::string_view input, std::string_view expected_state, std::string* code, std::string* error) {
+    const auto fail = [&](std::string message) {
+        if (error) *error = std::move(message);
+        return false;
+    };
+    const std::string text(trim(input));
+    if (text.empty()) return fail("nothing was entered");
+    std::string got_code, got_state;
+    const size_t question = text.find('?');
+    if (question != std::string::npos || text.find("://") != std::string::npos) {
+        // The redirect URL (or just its query): code= and state= are in the query, before any #fragment.
+        std::string_view query = question == std::string::npos ? std::string_view() : std::string_view(text).substr(question + 1);
+        if (const size_t hash = query.find('#'); hash != std::string_view::npos) query = query.substr(0, hash);
+        const auto params = http::parse_query(query);
+        const auto param = [&](const char* name) {
+            const auto it = params.find(name);
+            return it == params.end() ? std::string() : it->second;
+        };
+        if (!param("error").empty()) {
+            const std::string description = param("error_description");
+            return fail("the sign-in was refused: " + param("error") + (description.empty() ? std::string() : " (" + description + ")"));
+        }
+        got_code = param("code");
+        got_state = param("state");
+        if (got_code.empty()) return fail("that address has no code=... in it");
+    } else if (const size_t hash = text.find('#'); hash != std::string::npos) {
+        got_code = text.substr(0, hash);  // code#state, as Anthropic's own page shows it
+        got_state = text.substr(hash + 1);
+    } else {
+        got_code = text;
+    }
+    if (got_code.empty() || got_code.find_first_of(" \t\r\n") != std::string::npos) return fail("that is not an authorization code");
+    if (!expected_state.empty() && !got_state.empty() && got_state != expected_state) {
+        return fail("the state in it does not match this sign-in (was it started by another login?)");
+    }
+    if (code) *code = std::move(got_code);
+    return true;
+}
+
+AnthropicLoginResult anthropic_browser_login(const std::string& auth_path, const AnthropicLoginOptions& opt) {
+    AnthropicLoginResult out;
+    const auto fail = [&](std::string message) {
+        out.error = std::move(message);
+        return out;
+    };
+    const auto cancelled = [&] {
+        out.cancelled = true;
+        out.error = "cancelled";
+        return out;
+    };
+    const Pkce pkce = generate_pkce();
+    const std::string state = random_urlsafe(32);
+
+    LoopbackCallback loopback(opt.anthropic.callback_port, state);
+    const int port = loopback.up() ? loopback.port() : opt.anthropic.callback_port;
+    const std::string redirect_uri = "http://localhost:" + std::to_string(port) + "/callback";
+    const std::string url = opt.anthropic.authorize_url + "?code=true&client_id=" + http::url_encode(kAnthropicClientId) +
+                            "&response_type=code&redirect_uri=" + http::url_encode(redirect_uri) +
+                            "&scope=" + http::url_encode(kAnthropicScopes) + "&code_challenge=" + pkce.challenge +
+                            "&code_challenge_method=S256&state=" + state;
+    const std::string instructions =
+        loopback.up() ? "Sign in with your Claude account in the browser. If it cannot reach this machine, copy the address "
+                        "it ends on (http://localhost:" + std::to_string(port) + "/callback?code=...) or the code and paste it here; "
+                        "type cancel to give up."
+                      : "Sign in with your Claude account in the browser, then copy the address it ends on "
+                        "(http://localhost:" + std::to_string(port) + "/callback?code=...) or the code and paste it here; "
+                        "type cancel to give up.";
+    if (opt.on_auth) {
+        opt.on_auth(url, instructions);
+    } else {
+        std::fputs(("Open this URL to sign in to your Claude account:\n\n" + url + "\n\n" + instructions + "\n").c_str(), stdout);
+        std::fflush(stdout);
+        open_in_browser(url);
+    }
+
+    // Wait for the browser to come back to the loopback server, or for a code (or the redirect URL) pasted in.
+    std::string code, input;
+    bool watch_input = opt.input_fd >= 0;
+    const int64_t deadline = monotonic_ms() + opt.timeout_ms;
+    const auto take_line = [&](const std::string& raw_line, bool* give_up) {
+        const std::string line(trim(raw_line));
+        if (line.empty()) return false;
+        std::string lower = line;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lower == "cancel") {
+            *give_up = true;
+            return false;
+        }
+        std::string parse_error;
+        if (parse_oauth_code_input(line, state, &code, &parse_error)) return true;
+        std::fputs(("Not accepted: " + parse_error + ". Paste the code or the address again, or type cancel.\n").c_str(), stderr);
+        return false;
+    };
+    while (code.empty()) {
+        if (opt.cancel && opt.cancel->load()) return cancelled();
+        std::string browser_code, browser_error;
+        if (loopback.take(&browser_code, &browser_error)) {
+            if (!browser_error.empty()) return fail(browser_error);
+            code = std::move(browser_code);
+            break;
+        }
+        if (monotonic_ms() >= deadline) return fail("timed out waiting for the browser sign-in; run the login again");
+        if (!watch_input) {
+            if (!loopback.up()) return fail("cannot listen for the browser's redirect and there is no input to paste the code into");
+            sleep_ms(100);
+            continue;
+        }
+        pollfd p{opt.input_fd, POLLIN, 0};
+        const int rc = ::poll(&p, 1, 200);
+        if (rc <= 0 || !(p.revents & (POLLIN | POLLHUP | POLLERR))) continue;
+        char buf[4096];
+        const ssize_t n = ::read(opt.input_fd, buf, sizeof(buf));
+        bool give_up = false;
+        if (n > 0) {
+            input.append(buf, static_cast<size_t>(n));
+            for (size_t nl; (nl = input.find('\n')) != std::string::npos && code.empty() && !give_up;) {
+                const std::string line = input.substr(0, nl);
+                input.erase(0, nl + 1);
+                take_line(line, &give_up);
+            }
+        } else if (n == 0 || errno != EINTR) {
+            watch_input = false;  // end of input: only the browser can answer now
+            if (!input.empty()) take_line(input, &give_up);
+        }
+        if (give_up) return cancelled();
+    }
+
+    // Exchange the code for tokens.
+    const AnthropicTokenReply ex = anthropic_token_request(
+        opt.anthropic.token_url,
+        json::obj({{"grant_type", "authorization_code"},
+                   {"client_id", kAnthropicClientId},
+                   {"code", code},
+                   {"state", state},
+                   {"redirect_uri", redirect_uri},
+                   {"code_verifier", pkce.verifier}}),
+        opt.cancel, "exchange the sign-in code");
+    out.http_status = ex.http_status;
+    if (ex.cancelled) return cancelled();
+    if (!ex.ok) return fail(ex.error);
+
+    StoredCredential cred;
+    cred.provider = "anthropic";
+    cred.type = "oauth_anthropic";
+    cred.access_token = ex.tokens.access_token;
+    cred.refresh_token = ex.tokens.refresh_token;
+    cred.expires_at = ex.tokens.expires_at;
+    cred.account_id = ex.tokens.account_id;
+    if (auto previous = load_credential(auth_path, "anthropic")) {
+        cred.default_model = previous->default_model;
+        cred.api_url = previous->api_url;
+    }
+    std::string save_error;
+    if (!save_credential(auth_path, cred, &save_error)) return fail("signed in, but the login could not be saved: " + save_error);
+    out.ok = true;
+    out.credential = std::move(cred);
+    return out;
+}
+
+AnthropicLoginResult refresh_anthropic_token(const std::string& auth_path, const AnthropicEndpoints& endpoints,
+                                             const std::atomic<bool>* cancel) {
+    AnthropicLoginResult out;
+    auto stored = load_credential(auth_path, "anthropic");
+    if (!stored || !stored->anthropic_oauth() || stored->access_token.empty()) {
+        out.error = "not signed in to Claude with a browser login: run `sledge login anthropic`";
+        return out;
+    }
+    if (stored->refresh_token.empty()) {
+        out.error = "the saved Claude login has no refresh token: run `sledge login anthropic`";
+        return out;
+    }
+    const AnthropicTokenReply rep = anthropic_token_request(
+        endpoints.refresh_url,
+        json::obj({{"grant_type", "refresh_token"}, {"client_id", kAnthropicClientId}, {"refresh_token", stored->refresh_token}}),
+        cancel, "renew the Claude token");
+    out.http_status = rep.http_status;
+    out.cancelled = rep.cancelled;
+    if (!rep.ok) {
+        out.error = rep.error;
+        if (rep.http_status == 400 || rep.http_status == 401) out.error += ": run `sledge login anthropic` to sign in again";
+        return out;
+    }
+    stored->access_token = rep.tokens.access_token;
+    if (!rep.tokens.refresh_token.empty()) stored->refresh_token = rep.tokens.refresh_token;
+    stored->expires_at = rep.tokens.expires_at;
+    if (!rep.tokens.account_id.empty()) stored->account_id = rep.tokens.account_id;
+    std::string save_error;
+    if (!save_credential(auth_path, *stored, &save_error)) {
+        out.error = "renewed the Claude token, but it could not be saved: " + save_error;
+        return out;
+    }
+    out.ok = true;
+    out.credential = std::move(*stored);
+    return out;
+}
+
 // ---- what a request needs --------------------------------------------------------------------------------------------
 
 std::string resolve_api_key(const LlmSettings& s, std::string* source) {
@@ -837,10 +1326,14 @@ ResolvedAuth resolve_auth(const LlmSettings& s, bool force_refresh, const std::a
     if (info && info->auth == AuthKind::OAuthCodex) return resolve_codex(s, force_refresh, cancel);
     ResolvedAuth r;
     r.api_key = resolve_api_key(s, &r.source);
-    if (s.anthropic() && r.source == "auth.json") {
-        // A Claude subscription token saved by `sledge login anthropic` goes out as a bearer token.
+    if (s.anthropic() && (r.source == "auth.json" || r.source == "none") && !s.auth_path.empty()) {
         auto stored = load_credential(s.auth_path, s.provider);
-        r.anthropic_oauth = stored && stored->type == "oauth_anthropic";
+        // A browser login (access and refresh token) is renewed when it is about to expire.
+        if (r.source == "none" && stored && stored->anthropic_oauth() && !stored->access_token.empty()) {
+            return resolve_anthropic_oauth(s, *stored, force_refresh, cancel);
+        }
+        // A setup-token saved by `sledge login anthropic` goes out as a bearer token as it is.
+        if (r.source == "auth.json") r.anthropic_oauth = stored && stored->anthropic_oauth();
     }
     return r;
 }

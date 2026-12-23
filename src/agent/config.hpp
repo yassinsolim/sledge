@@ -53,6 +53,15 @@ struct CodexEndpoints {
     std::string auth = "https://auth.openai.com";
 };
 
+// Where the Claude Pro/Max browser sign-in (Anthropic OAuth, PKCE) talks to. Always Anthropic itself; tests point it at
+// a mock server.
+struct AnthropicEndpoints {
+    std::string authorize_url = "https://claude.ai/oauth/authorize";  // the page the user opens
+    std::string token_url = "https://api.anthropic.com/v1/oauth/token";      // authorization code exchange
+    std::string refresh_url = "https://platform.claude.com/v1/oauth/token";  // renewal with the refresh token
+    int callback_port = 54545;  // loopback port of the redirect (127.0.0.1); another free one when it is busy
+};
+
 // ---- model settings ----------------------------------------------------------------------------------------
 
 struct LlmSettings {
@@ -76,6 +85,7 @@ struct LlmSettings {
     std::string auth_path;
     GitHubEndpoints github;
     CodexEndpoints codex;
+    AnthropicEndpoints anthropic_endpoints;
     // Anthropic: the key is a Claude subscription token (`sledge login anthropic` saved it as "oauth_anthropic"); sent
     // as a bearer token. Keys that start with sk-ant-oat are treated the same without this flag.
     bool anthropic_oauth = false;

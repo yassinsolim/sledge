@@ -723,10 +723,11 @@ ChatResult LlmClient::chat(const std::vector<Message>& messages, const json::Val
     }
     ChatResult r = LlmClient(with_auth(s_, auth)).send(messages, tools, sink, cancel);
     const ProviderInfo* info = find_provider(s_.provider);
-    if (r.http_status == 401 && info && (info->auth == AuthKind::OAuthCopilot || info->auth == AuthKind::OAuthCodex) &&
+    if (r.http_status == 401 &&
+        ((info && (info->auth == AuthKind::OAuthCopilot || info->auth == AuthKind::OAuthCodex)) || auth.anthropic_oauth) &&
         r.content.empty() && !r.cancelled) {
-        // A Copilot or ChatGPT token the server no longer accepts (revoked, or the clock is off): renew it once and try
-        // again.
+        // A Copilot, ChatGPT or Claude token the server no longer accepts (revoked, or the clock is off): renew it once
+        // and try again.
         const ResolvedAuth renewed = resolve_auth(s_, true, cancel);
         if (renewed.ok && renewed.api_key != auth.api_key) r = LlmClient(with_auth(s_, renewed)).send(messages, tools, sink, cancel);
     }

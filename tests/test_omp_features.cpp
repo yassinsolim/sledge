@@ -14,6 +14,7 @@
 #include <fstream>
 #include <functional>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -5909,23 +5910,6 @@ TEST(copilot_chat_sends_the_required_headers_and_renews_a_rejected_token) {
 
 namespace {
 
-std::string base64url_encode(std::string_view in) {
-    static const char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    std::string out;
-    uint32_t acc = 0;
-    int bits = 0;
-    for (const char ch : in) {
-        acc = (acc << 8) | static_cast<unsigned char>(ch);
-        bits += 8;
-        while (bits >= 6) {
-            bits -= 6;
-            out.push_back(kAlphabet[(acc >> bits) & 63]);
-        }
-    }
-    if (bits > 0) out.push_back(kAlphabet[(acc << (6 - bits)) & 63]);
-    return out;  // no padding
-}
-
 // An unsigned JWT whose payload carries the ChatGPT account id and an expiry.
 std::string fake_jwt(const std::string& account_id, int64_t exp, const std::string& tag = std::string()) {
     json::Value claims = json::obj({{"exp", exp}, {"tag", tag}});
@@ -6636,6 +6620,576 @@ TEST(anthropic_subscription_tokens_are_sent_as_bearer_tokens_and_api_keys_as_x_a
     r = ask("", path);
     CHECK_EQ(last().header("x-api-key"), std::string("sk-ant-api03-saved"));
     CHECK(last().header("Authorization").empty());
+}
+
+// ---- Claude Pro/Max browser login: PKCE, loopback callback or pasted code, token exchange and renewal ------------------
+
+namespace {
+
+std::string hex_of(const std::string& bytes) {
+    static const char kHex[] = "0123456789abcdef";
+    std::string out;
+    for (const unsigned char c : bytes) {
+        out.push_back(kHex[c >> 4]);
+        out.push_back(kHex[c & 15]);
+    }
+    return out;
+}
+
+struct MockAnthropic {
+    TestServer ts;
+    std::mutex mu;
+    std::vector<http::Request> token_requests, refresh_requests, message_requests;
+    int token_status = 200;
+    int refresh_status = 200;
+    int reject_next_messages = 0;  // that many Messages requests get a 401
+    int64_t lifetime_sec = 28800;
+    std::function<void()> on_refresh;  // runs when a renewal arrives, before it is answered
+
+    template <typename F>
+    void configure(F&& change) {
+        std::lock_guard<std::mutex> lock(mu);
+        change();
+    }
+    std::string base() const { return ts.url(""); }
+    AnthropicEndpoints endpoints() const {
+        AnthropicEndpoints e;
+        e.authorize_url = base() + "/oauth/authorize";
+        e.token_url = base() + "/v1/oauth/token";
+        e.refresh_url = base() + "/refresh/v1/oauth/token";
+        e.callback_port = 0;  // an ephemeral port: tests never compete for 54545
+        return e;
+    }
+    std::vector<http::Request> seen(const std::vector<http::Request>& list) {
+        std::lock_guard<std::mutex> lock(mu);
+        return list;
+    }
+
+    bool start() {
+        ts.server.route("POST", "/v1/oauth/token", [this](const http::Request& req, http::ResponseWriter& w) {
+            int status;
+            size_t n;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                token_requests.push_back(req);
+                status = token_status;
+                n = token_requests.size();
+            }
+            if (status != 200) {
+                w.send_json(status, R"({"error":{"type":"invalid_grant","message":"Invalid code"}})");
+                return;
+            }
+            w.send_json(200, json::obj({{"access_token", "sk-ant-oat01-access-" + std::to_string(n)},
+                                        {"refresh_token", "sk-ant-ort01-refresh-" + std::to_string(n)},
+                                        {"expires_in", lifetime_sec},
+                                        {"account", json::obj({{"email_address", "me@example.com"}, {"uuid", "acct-uuid"}})},
+                                        {"organization", json::obj({{"uuid", "org-uuid"}, {"name", "Org"}})}})
+                                .dump());
+        });
+        ts.server.route("POST", "/refresh/v1/oauth/token", [this](const http::Request& req, http::ResponseWriter& w) {
+            int status;
+            size_t n;
+            std::function<void()> hook;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                refresh_requests.push_back(req);
+                status = refresh_status;
+                n = refresh_requests.size();
+                hook = on_refresh;
+            }
+            if (hook) hook();
+            if (status != 200) {
+                w.send_json(status, R"({"error":"invalid_grant","error_description":"Refresh token not found or invalid"})");
+                return;
+            }
+            w.send_json(200, json::obj({{"access_token", "sk-ant-oat01-renewed-" + std::to_string(n)},
+                                        {"refresh_token", "sk-ant-ort01-rotated-" + std::to_string(n)},
+                                        {"expires_in", lifetime_sec}})
+                                .dump());
+        });
+        ts.server.route("POST", "/v1/messages", [this](const http::Request& req, http::ResponseWriter& w) {
+            bool reject = false;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                message_requests.push_back(req);
+                if (reject_next_messages > 0) {
+                    --reject_next_messages;
+                    reject = true;
+                }
+            }
+            if (reject) {
+                w.send_json(401, R"({"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired."}})");
+                return;
+            }
+            w.send_json(200, R"({"content":[{"type":"text","text":"Hi from Claude."}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":4}})");
+        });
+        return ts.start();
+    }
+};
+
+LlmSettings anthropic_oauth_settings(MockAnthropic& mock, const std::string& auth_path) {
+    LlmSettings s = provider_settings("anthropic", auth_path);
+    s.api_url = mock.base() + "/v1/messages";
+    s.anthropic_endpoints = mock.endpoints();
+    s.stream = false;
+    return s;
+}
+
+StoredCredential anthropic_login(const std::string& access, const std::string& refresh, int64_t expires_at) {
+    StoredCredential c;
+    c.provider = "anthropic";
+    c.type = "oauth_anthropic";
+    c.access_token = access;
+    c.refresh_token = refresh;
+    c.expires_at = expires_at;
+    c.account_id = "me@example.com";
+    c.default_model = "claude-sonnet-4-5";
+    return c;
+}
+
+std::map<std::string, std::string> query_of(const std::string& url) {
+    const size_t q = url.find('?');
+    return http::parse_query(q == std::string::npos ? std::string() : url.substr(q + 1));
+}
+
+}  // namespace
+
+TEST(sha256_matches_the_published_test_vectors) {
+    CHECK_EQ(hex_of(sha256_bytes("")), std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+    CHECK_EQ(hex_of(sha256_bytes("abc")), std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    // 56 bytes: the length no longer fits in the block that holds the marker, so a second block is needed.
+    CHECK_EQ(hex_of(sha256_bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+             std::string("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
+    CHECK_EQ(hex_of(sha256_bytes(std::string(1000000, 'a'))),
+             std::string("cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"));
+    CHECK_EQ(sha256_bytes("abc").size(), size_t(32));
+}
+
+TEST(pkce_challenge_is_the_s256_of_the_verifier_per_rfc_7636) {
+    // RFC 7636 appendix B.
+    const Pkce rfc = pkce_from_verifier("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+    CHECK_EQ(rfc.verifier, std::string("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"));
+    CHECK_EQ(rfc.challenge, std::string("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"));
+    CHECK_EQ(base64url_encode(""), std::string());
+    CHECK_EQ(base64url_encode("f"), std::string("Zg"));
+    CHECK_EQ(base64url_encode("fo"), std::string("Zm8"));
+    CHECK_EQ(base64url_encode("foo"), std::string("Zm9v"));
+    CHECK_EQ(base64url_encode(std::string("\xfb\xff\xfe", 3)), std::string("-__-"));  // '-' and '_', no '+' or '/'
+
+    const Pkce a = generate_pkce(), b = generate_pkce();
+    CHECK_EQ(a.verifier.size(), size_t(43));  // 32 bytes, no padding
+    CHECK_EQ(a.challenge, base64url_encode(sha256_bytes(a.verifier)));
+    CHECK_EQ(a.challenge.size(), size_t(43));
+    CHECK(a.verifier != b.verifier);
+    CHECK_EQ(a.verifier.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"), std::string::npos);
+    CHECK_EQ(random_urlsafe(0), std::string());
+    CHECK_EQ(random_urlsafe(5).size(), size_t(7));
+}
+
+TEST(pasted_sign_in_input_is_a_redirect_url_a_code_hash_state_or_a_bare_code) {
+    std::string code, error;
+    // The whole address the browser ended on.
+    CHECK(parse_oauth_code_input("http://localhost:54545/callback?code=ABC&state=XYZ", "XYZ", &code, &error));
+    CHECK_EQ(code, std::string("ABC"));
+    CHECK(parse_oauth_code_input("  http://localhost:54545/callback?state=XYZ&code=a%2Bb%2Fc  \n", "XYZ", &code, &error));
+    CHECK_EQ(code, std::string("a+b/c"));
+    CHECK(parse_oauth_code_input("http://localhost:54545/callback?code=ABC&state=XYZ#frag", "XYZ", &code, &error));
+    CHECK_EQ(code, std::string("ABC"));
+    // What Anthropic's own page shows, and the code alone.
+    CHECK(parse_oauth_code_input("ABC#XYZ", "XYZ", &code, &error));
+    CHECK_EQ(code, std::string("ABC"));
+    CHECK(parse_oauth_code_input("  ABC  ", "XYZ", &code, &error));
+    CHECK_EQ(code, std::string("ABC"));
+    CHECK(parse_oauth_code_input("http://localhost:54545/callback?code=NOSTATE", "XYZ", &code, &error));  // no state to compare
+    CHECK_EQ(code, std::string("NOSTATE"));
+    CHECK(parse_oauth_code_input("ABC#anything", "", &code, &error));  // nothing expected: nothing to compare
+    CHECK_EQ(code, std::string("ABC"));
+
+    // A state that belongs to another sign-in is refused and `code` is left alone.
+    code = "kept";
+    CHECK(!parse_oauth_code_input("http://localhost:54545/callback?code=ABC&state=OTHER", "XYZ", &code, &error));
+    CHECK(contains(error, "state"));
+    CHECK(!parse_oauth_code_input("ABC#OTHER", "XYZ", &code, &error));
+    CHECK(contains(error, "state"));
+    CHECK_EQ(code, std::string("kept"));
+    // Nothing usable.
+    CHECK(!parse_oauth_code_input("", "XYZ", &code, &error));
+    CHECK(!parse_oauth_code_input("   \n", "XYZ", &code, &error));
+    CHECK(!parse_oauth_code_input("two words", "XYZ", &code, &error));
+    CHECK(!parse_oauth_code_input("http://localhost:54545/callback?state=XYZ", "XYZ", &code, &error));
+    CHECK(contains(error, "code="));
+    CHECK(!parse_oauth_code_input("http://localhost:54545/callback?error=access_denied&error_description=No+thanks&state=XYZ", "XYZ", &code, &error));
+    CHECK(contains(error, "access_denied"));
+    CHECK(contains(error, "No thanks"));
+    CHECK_EQ(code, std::string("kept"));
+}
+
+TEST(anthropic_browser_login_takes_the_redirect_on_the_loopback_server_and_saves_the_tokens) {
+    NoProviderKeys clean;
+    Scratch home("anthropic-login-loopback");
+    const std::string path = home.sub("sledge/auth.json");
+    MockAnthropic mock;
+    REQUIRE(mock.start());
+    std::string err;
+    // An earlier login's default model and endpoint survive; its key does not.
+    StoredCredential before = api_key_login("anthropic", "sk-ant-api03-old", "claude-opus-4-1", "https://proxy.example.com/v1/messages");
+    REQUIRE(save_credential(path, before, &err));
+
+    std::string shown_url, shown_text;
+    http::Response wrong_state, good;
+    std::thread browser;
+    AnthropicLoginOptions opt;
+    opt.anthropic = mock.endpoints();
+    opt.input_fd = -1;
+    opt.timeout_ms = 30000;
+    opt.on_auth = [&](const std::string& url, const std::string& text) {
+        shown_url = url;
+        shown_text = text;
+        const auto q = query_of(url);
+        std::string redirect = q.at("redirect_uri");
+        redirect.replace(redirect.find("localhost"), 9, "127.0.0.1");
+        browser = std::thread([&, redirect, state = q.at("state")] {
+            http::RequestOptions ro;
+            ro.connect_timeout_ms = 5000;
+            ro.idle_timeout_ms = 5000;
+            // A response that belongs to another sign-in does not end the wait ...
+            wrong_state = http::request("GET", redirect + "?code=evil&state=wrong", {}, {}, ro);
+            // ... the right one does.
+            good = http::request("GET", redirect + "?code=auth-code-1&state=" + state, {}, {}, ro);
+        });
+    };
+    const AnthropicLoginResult r = anthropic_browser_login(path, opt);
+    if (browser.joinable()) browser.join();
+    CHECK(r.ok);
+    CHECK(r.error.empty());
+
+    // The page: the authorization URL with PKCE S256 and the loopback redirect.
+    CHECK(shown_url.rfind(mock.base() + "/oauth/authorize?", 0) == 0);
+    CHECK(contains(shown_text, "paste"));
+    const auto q = query_of(shown_url);
+    CHECK_EQ(q.at("code"), std::string("true"));
+    CHECK_EQ(q.at("client_id"), std::string("9d1c250a-e61b-44d9-88ed-5944d1962f5e"));
+    CHECK_EQ(q.at("response_type"), std::string("code"));
+    CHECK_EQ(q.at("scope"), std::string("org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"));
+    CHECK_EQ(q.at("code_challenge_method"), std::string("S256"));
+    CHECK(q.at("redirect_uri").rfind("http://localhost:", 0) == 0);
+    CHECK(q.at("redirect_uri").size() > 10 && q.at("redirect_uri").substr(q.at("redirect_uri").size() - 9) == "/callback");
+    CHECK_EQ(q.at("state").size(), size_t(43));
+
+    // The browser got a page for each answer.
+    CHECK_EQ(wrong_state.status, 400);
+    CHECK_EQ(good.status, 200);
+    CHECK(contains(good.body, "Signed in to Sledge. You can close this tab."));
+
+    // The code went to the token endpoint as JSON, with the verifier that hashes to the challenge.
+    const auto tokens = mock.seen(mock.token_requests);
+    REQUIRE(tokens.size() == 1);
+    CHECK(contains(tokens[0].header("Content-Type"), "application/json"));
+    const auto body = json::parse(tokens[0].body);
+    REQUIRE(body.has_value());
+    CHECK_EQ(body->get("grant_type").as_string(), std::string("authorization_code"));
+    CHECK_EQ(body->get("client_id").as_string(), std::string("9d1c250a-e61b-44d9-88ed-5944d1962f5e"));
+    CHECK_EQ(body->get("code").as_string(), std::string("auth-code-1"));
+    CHECK_EQ(body->get("state").as_string(), q.at("state"));
+    CHECK_EQ(body->get("redirect_uri").as_string(), q.at("redirect_uri"));
+    CHECK_EQ(base64url_encode(sha256_bytes(body->get("code_verifier").as_string())), q.at("code_challenge"));
+
+    // auth.json: a bearer login with its refresh token, private, with the earlier extras kept.
+    const int64_t now = wall_ms() / 1000;
+    const auto saved = load_credential(path, "anthropic");
+    REQUIRE(saved.has_value());
+    CHECK_EQ(saved->type, std::string("oauth_anthropic"));
+    CHECK_EQ(saved->access_token, std::string("sk-ant-oat01-access-1"));
+    CHECK_EQ(saved->refresh_token, std::string("sk-ant-ort01-refresh-1"));
+    CHECK(saved->expires_at >= now + 28700 && saved->expires_at <= now + 28900);
+    CHECK_EQ(saved->account_id, std::string("me@example.com"));
+    CHECK(saved->api_key.empty());
+    CHECK_EQ(saved->default_model, std::string("claude-opus-4-1"));
+    CHECK_EQ(saved->api_url, std::string("https://proxy.example.com/v1/messages"));
+    CHECK(!saved->oauth());
+    CHECK_EQ(perm_bits(path), 0600u);
+    CHECK_EQ(perm_bits(parent_path(path)), 0700u);
+    const json::Value file = read_json_file(path);
+    CHECK_EQ(file["anthropic"]["type"].as_string(), std::string("oauth_anthropic"));
+    CHECK(!file["anthropic"].contains("api_key"));
+    for (const ProviderStatus& st : provider_statuses(path)) {
+        if (st.info->name == "anthropic") CHECK_EQ(st.auth, std::string("oauth"));
+    }
+
+    // The saved login is used as a bearer token without asking Anthropic for anything else.
+    const ag::LlmClient client(anthropic_oauth_settings(mock, path));
+    const ag::ChatResult chat = client.chat({user_msg("hi")}, json::Value::array(), nullptr, nullptr);
+    CHECK(chat.error.empty());
+    const auto sent = mock.seen(mock.message_requests);
+    REQUIRE(sent.size() == 1);
+    CHECK_EQ(sent[0].header("Authorization"), std::string("Bearer sk-ant-oat01-access-1"));
+    CHECK_EQ(sent[0].header("anthropic-beta"), std::string("oauth-2025-04-20"));
+    CHECK(sent[0].header("x-api-key").empty());
+    CHECK(mock.seen(mock.refresh_requests).empty());
+}
+
+TEST(anthropic_browser_login_accepts_a_pasted_code_when_the_loopback_port_is_taken) {
+    NoProviderKeys clean;
+    Scratch home("anthropic-login-paste");
+    const std::string path = home.sub("auth.json");
+    MockAnthropic mock;
+    REQUIRE(mock.start());
+    TestServer squatter;  // holds the preferred callback port
+    REQUIRE(squatter.start());
+
+    int fds[2];
+    REQUIRE(::pipe(fds) == 0);
+    AnthropicLoginOptions opt;
+    opt.anthropic = mock.endpoints();
+    opt.anthropic.callback_port = squatter.server.port();
+    opt.input_fd = fds[0];
+    opt.timeout_ms = 30000;
+    std::string state, redirect;
+    opt.on_auth = [&](const std::string& url, const std::string&) {
+        const auto q = query_of(url);
+        state = q.at("state");
+        redirect = q.at("redirect_uri");
+        // Nothing, a code of another sign-in, and the real one: only the last counts.
+        const std::string typed = "\nsomething#wrong-state\nmanual-code-1#" + state + "\n";
+        REQUIRE(::write(fds[1], typed.data(), typed.size()) == static_cast<ssize_t>(typed.size()));
+    };
+    const AnthropicLoginResult r = anthropic_browser_login(path, opt);
+    ::close(fds[0]);
+    ::close(fds[1]);
+    CHECK(r.ok);
+    CHECK(r.error.empty());
+    CHECK(redirect.find(":" + std::to_string(squatter.server.port()) + "/") == std::string::npos);  // moved to another port
+    const auto tokens = mock.seen(mock.token_requests);
+    REQUIRE(tokens.size() == 1);
+    const auto body = json::parse(tokens[0].body);
+    REQUIRE(body.has_value());
+    CHECK_EQ(body->get("code").as_string(), std::string("manual-code-1"));
+    CHECK_EQ(body->get("state").as_string(), state);
+    CHECK_EQ(body->get("redirect_uri").as_string(), redirect);
+    const auto saved = load_credential(path, "anthropic");
+    REQUIRE(saved.has_value());
+    CHECK_EQ(saved->type, std::string("oauth_anthropic"));
+    CHECK_EQ(saved->access_token, std::string("sk-ant-oat01-access-1"));
+    CHECK_EQ(perm_bits(path), 0600u);
+
+    // The whole redirect URL pasted in works the same way.
+    Scratch home2("anthropic-login-paste-url");
+    const std::string path2 = home2.sub("auth.json");
+    REQUIRE(::pipe(fds) == 0);
+    opt.input_fd = fds[0];
+    opt.on_auth = [&](const std::string& url, const std::string&) {
+        const auto q = query_of(url);
+        const std::string typed = "http://localhost:54545/callback?code=url-code-1&state=" + q.at("state") + "\n";
+        REQUIRE(::write(fds[1], typed.data(), typed.size()) == static_cast<ssize_t>(typed.size()));
+    };
+    const AnthropicLoginResult r2 = anthropic_browser_login(path2, opt);
+    ::close(fds[0]);
+    ::close(fds[1]);
+    CHECK(r2.ok);
+    REQUIRE(mock.seen(mock.token_requests).size() == 2);
+    CHECK_EQ(json::parse(mock.seen(mock.token_requests)[1].body)->get("code").as_string(), std::string("url-code-1"));
+}
+
+TEST(anthropic_browser_login_reports_cancel_refusal_and_a_rejected_code_without_saving) {
+    NoProviderKeys clean;
+    Scratch home("anthropic-login-fail");
+    const std::string path = home.sub("auth.json");
+    MockAnthropic mock;
+    REQUIRE(mock.start());
+    int fds[2];
+    REQUIRE(::pipe(fds) == 0);
+    AnthropicLoginOptions opt;
+    opt.anthropic = mock.endpoints();
+    opt.input_fd = fds[0];
+    opt.timeout_ms = 30000;
+    const auto type_line = [&](const std::string& line) {
+        const std::string typed = line + "\n";
+        REQUIRE(::write(fds[1], typed.data(), typed.size()) == static_cast<ssize_t>(typed.size()));
+    };
+
+    // `cancel` gives up.
+    opt.on_auth = [&](const std::string&, const std::string&) { type_line("Cancel"); };
+    AnthropicLoginResult r = anthropic_browser_login(path, opt);
+    CHECK(!r.ok);
+    CHECK(r.cancelled);
+    CHECK(!path_exists(path));
+    CHECK(mock.seen(mock.token_requests).empty());
+
+    // The error redirect of a denied sign-in ends it with the reason.
+    std::thread browser;
+    http::Response denied_page;
+    opt.on_auth = [&](const std::string& url, const std::string&) {
+        const auto q = query_of(url);
+        std::string redirect = q.at("redirect_uri");
+        redirect.replace(redirect.find("localhost"), 9, "127.0.0.1");
+        browser = std::thread([&, redirect, state = q.at("state")] {
+            denied_page = http::request("GET", redirect + "?error=access_denied&state=" + state, {}, {}, http::RequestOptions());
+        });
+    };
+    r = anthropic_browser_login(path, opt);
+    if (browser.joinable()) browser.join();
+    CHECK(!r.ok);
+    CHECK(!r.cancelled);
+    CHECK(contains(r.error, "access_denied"));
+    CHECK_EQ(denied_page.status, 400);
+    CHECK(!path_exists(path));
+
+    // Ctrl+C.
+    std::atomic<bool> interrupted{false};
+    opt.cancel = &interrupted;
+    opt.on_auth = [&](const std::string&, const std::string&) { interrupted.store(true); };
+    r = anthropic_browser_login(path, opt);
+    CHECK(r.cancelled);
+    opt.cancel = nullptr;
+
+    // A code the server refuses: the reason is reported and nothing is saved.
+    mock.configure([&] { mock.token_status = 400; });
+    opt.on_auth = [&](const std::string& url, const std::string&) { type_line("bad-code#" + query_of(url).at("state")); };
+    r = anthropic_browser_login(path, opt);
+    CHECK(!r.ok);
+    CHECK_EQ(r.http_status, 400);
+    CHECK(contains(r.error, "Invalid code"));
+    CHECK(!path_exists(path));
+    mock.configure([&] { mock.token_status = 200; });
+
+    // Nobody answers: the wait ends at the timeout.
+    opt.on_auth = [](const std::string&, const std::string&) {};
+    opt.timeout_ms = 300;
+    r = anthropic_browser_login(path, opt);
+    CHECK(!r.ok);
+    CHECK(contains(r.error, "timed out"));
+    ::close(fds[0]);
+    ::close(fds[1]);
+}
+
+TEST(anthropic_token_is_renewed_before_it_expires_and_after_a_401) {
+    NoProviderKeys clean;
+    Scratch home("anthropic-refresh");
+    const std::string path = home.sub("auth.json");
+    MockAnthropic mock;
+    REQUIRE(mock.start());
+    std::string err;
+    const int64_t now = wall_ms() / 1000;
+    const std::vector<ag::Message> msgs = {user_msg("hi")};
+
+    // Expired: renewed first, with the refresh grant as JSON; the rotated tokens are saved (mode 600) and used.
+    REQUIRE(save_credential(path, anthropic_login("sk-ant-oat01-expired", "sk-ant-ort01-old", now - 10), &err));
+    const ag::LlmClient client(anthropic_oauth_settings(mock, path));
+    ag::ChatResult r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK(r.error.empty());
+    CHECK_EQ(r.content, std::string("Hi from Claude."));
+    auto refreshes = mock.seen(mock.refresh_requests);
+    REQUIRE(refreshes.size() == 1);
+    CHECK(contains(refreshes[0].header("Content-Type"), "application/json"));
+    auto body = json::parse(refreshes[0].body);
+    REQUIRE(body.has_value());
+    CHECK_EQ(body->get("grant_type").as_string(), std::string("refresh_token"));
+    CHECK_EQ(body->get("client_id").as_string(), std::string("9d1c250a-e61b-44d9-88ed-5944d1962f5e"));
+    CHECK_EQ(body->get("refresh_token").as_string(), std::string("sk-ant-ort01-old"));
+    CHECK(mock.seen(mock.token_requests).empty());
+    auto saved = load_credential(path, "anthropic");
+    REQUIRE(saved.has_value());
+    CHECK_EQ(saved->access_token, std::string("sk-ant-oat01-renewed-1"));
+    CHECK_EQ(saved->refresh_token, std::string("sk-ant-ort01-rotated-1"));
+    CHECK(saved->expires_at >= now + 28700);
+    CHECK_EQ(saved->default_model, std::string("claude-sonnet-4-5"));
+    CHECK_EQ(saved->account_id, std::string("me@example.com"));
+    CHECK_EQ(perm_bits(path), 0600u);
+    auto sent = mock.seen(mock.message_requests);
+    REQUIRE(sent.size() == 1);
+    CHECK_EQ(sent[0].header("Authorization"), std::string("Bearer sk-ant-oat01-renewed-1"));
+    CHECK_EQ(sent[0].header("anthropic-beta"), std::string("oauth-2025-04-20"));
+
+    // The renewed token is used as it is the next time.
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK(r.error.empty());
+    CHECK_EQ(mock.seen(mock.refresh_requests).size(), size_t(1));
+
+    // Within kAnthropicRefreshMarginSec of expiring counts as expired; ten minutes of life left does not.
+    CHECK_EQ(kAnthropicRefreshMarginSec, 300);
+    REQUIRE(save_credential(path, anthropic_login("sk-ant-oat01-near", "sk-ant-ort01-near", now + 200), &err));
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK_EQ(mock.seen(mock.refresh_requests).size(), size_t(2));
+    REQUIRE(save_credential(path, anthropic_login("sk-ant-oat01-fresh", "sk-ant-ort01-fresh", now + 600), &err));
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK_EQ(mock.seen(mock.refresh_requests).size(), size_t(2));
+    CHECK_EQ(mock.seen(mock.message_requests).back().header("Authorization"), std::string("Bearer sk-ant-oat01-fresh"));
+
+    // A token the server rejects is renewed once and the same request is sent again.
+    mock.configure([&] { mock.reject_next_messages = 1; });
+    const size_t sent_before = mock.seen(mock.message_requests).size();
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK(r.error.empty());
+    CHECK_EQ(r.content, std::string("Hi from Claude."));
+    sent = mock.seen(mock.message_requests);
+    REQUIRE(sent.size() == sent_before + 2);
+    CHECK_EQ(sent[sent_before].header("Authorization"), std::string("Bearer sk-ant-oat01-fresh"));
+    saved = load_credential(path, "anthropic");
+    REQUIRE(saved.has_value());
+    CHECK(saved->access_token != "sk-ant-oat01-fresh");
+    CHECK_EQ(sent[sent_before + 1].header("Authorization"), "Bearer " + saved->access_token);
+    CHECK_EQ(saved->refresh_token, std::string("sk-ant-ort01-rotated-3"));
+    CHECK_EQ(mock.seen(mock.refresh_requests).size(), size_t(3));
+    CHECK_EQ(json::parse(mock.seen(mock.refresh_requests).back().body)->get("refresh_token").as_string(), std::string("sk-ant-ort01-fresh"));
+
+    // When the renewed token is refused too, the error comes back instead of a loop.
+    mock.configure([&] { mock.reject_next_messages = 100; });
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK_EQ(r.http_status, 401);
+    CHECK_EQ(mock.seen(mock.message_requests).size(), sent_before + 4);
+    mock.configure([&] { mock.reject_next_messages = 0; });
+
+    // Another sledge process renewed first (refresh tokens are single-use): its tokens are used, not an error.
+    REQUIRE(save_credential(path, anthropic_login("sk-ant-oat01-stale", "sk-ant-ort01-stale", now - 10), &err));
+    mock.configure([&] {
+        mock.refresh_status = 400;
+        mock.on_refresh = [&] {
+            std::string ignored;
+            save_credential(path, anthropic_login("sk-ant-oat01-by-peer", "sk-ant-ort01-by-peer", now + 28000), &ignored);
+        };
+    });
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK(r.error.empty());
+    CHECK_EQ(mock.seen(mock.message_requests).back().header("Authorization"), std::string("Bearer sk-ant-oat01-by-peer"));
+    mock.configure([&] { mock.on_refresh = nullptr; });
+
+    // A refused renewal says how to sign in again and leaves the file alone.
+    REQUIRE(save_credential(path, anthropic_login("sk-ant-oat01-dead", "sk-ant-ort01-dead", now - 10), &err));
+    const std::string file_before = *read_text_file(path);
+    const AnthropicLoginResult refused = refresh_anthropic_token(path, mock.endpoints());
+    CHECK(!refused.ok);
+    CHECK_EQ(refused.http_status, 400);
+    CHECK(contains(refused.error, "sledge login anthropic"));
+    CHECK_EQ(*read_text_file(path), file_before);
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK(!r.error.empty());
+    CHECK(contains(r.error, "sledge login anthropic"));
+    mock.configure([&] { mock.refresh_status = 200; });
+
+    // Nothing to renew with: a token that still lives is used, an expired one is an error that says what to do.
+    REQUIRE(save_credential(path, anthropic_login("sk-ant-oat01-norefresh", "", now + 100), &err));
+    const size_t refreshes_before = mock.seen(mock.refresh_requests).size();
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK(r.error.empty());
+    CHECK_EQ(mock.seen(mock.message_requests).back().header("Authorization"), std::string("Bearer sk-ant-oat01-norefresh"));
+    REQUIRE(save_credential(path, anthropic_login("sk-ant-oat01-norefresh", "", now - 100), &err));
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK(contains(r.error, "no refresh token"));
+    CHECK_EQ(mock.seen(mock.refresh_requests).size(), refreshes_before);
+
+    // A setup-token saved by hand has no refresh token and is sent as it is; a 401 does not loop.
+    StoredCredential setup = api_key_login("anthropic", "sk-ant-oat01-setup-token");
+    setup.type = "oauth_anthropic";
+    REQUIRE(save_credential(path, setup, &err));
+    mock.configure([&] { mock.reject_next_messages = 100; });
+    const size_t before_setup = mock.seen(mock.message_requests).size();
+    r = client.chat(msgs, json::Value::array(), nullptr, nullptr);
+    CHECK_EQ(r.http_status, 401);
+    CHECK_EQ(mock.seen(mock.message_requests).size(), before_setup + 1);
+    CHECK_EQ(mock.seen(mock.message_requests).back().header("Authorization"), std::string("Bearer sk-ant-oat01-setup-token"));
+    CHECK_EQ(mock.seen(mock.refresh_requests).size(), refreshes_before);
+    mock.configure([&] { mock.reject_next_messages = 0; });
+    CHECK(!read_json_file(path)["anthropic"].contains("access_token"));
 }
 
 TEST(model_listing_asks_every_provider_with_its_own_credentials) {
