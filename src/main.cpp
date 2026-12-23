@@ -2382,9 +2382,44 @@ int cmd_update(const Cli& cli, const char* argv0) {
         download_url = "https://github.com/yassinsolim/sledge/releases/download/" + tag + "/" + asset_name;
     }
 
-    const bool same = latest == SLEDGE_VERSION;
+    auto parse_semver = [](std::string_view s, int out[3]) -> bool {
+        if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) s.remove_prefix(1);
+        const size_t dash = s.find_first_of("-+");
+        if (dash != std::string_view::npos) s = s.substr(0, dash);
+        int parts = 0;
+        size_t pos = 0;
+        while (pos <= s.size() && parts < 3) {
+            const size_t dot = s.find('.', pos);
+            const std::string_view seg = dot == std::string_view::npos ? s.substr(pos) : s.substr(pos, dot - pos);
+            if (seg.empty()) return false;
+            int val = 0;
+            for (char ch : seg) {
+                if (ch < '0' || ch > '9') return false;
+                val = val * 10 + (ch - '0');
+            }
+            out[parts++] = val;
+            if (dot == std::string_view::npos) break;
+            pos = dot + 1;
+        }
+        while (parts < 3) out[parts++] = 0;
+        return true;
+    };
+    int cur_v[3] = {0, 0, 0}, lat_v[3] = {0, 0, 0};
+    const bool parsed_ok = parse_semver(SLEDGE_VERSION, cur_v) && parse_semver(latest, lat_v);
+    int cmp = 0;  // >0: latest is newer, 0: equal, <0: latest is older (downgrade)
+    if (parsed_ok) {
+        for (int i = 0; i < 3 && cmp == 0; ++i) cmp = (lat_v[i] > cur_v[i]) ? 1 : (lat_v[i] < cur_v[i] ? -1 : 0);
+    } else if (latest != SLEDGE_VERSION) {
+        cmp = 1;
+    }
+
+    if (cmp < 0) {
+        print(term::green("up to date: ") + "installed sledge " + SLEDGE_VERSION + " is newer than latest release " + latest +
+              " (refusing downgrade)\n");
+        return 0;
+    }
     if (cli.has("check")) {
-        if (same) {
+        if (cmp == 0) {
             print(term::green("up to date: ") + "sledge " + SLEDGE_VERSION + " (" + target + ")\n");
         } else {
             print(term::yellow("update available: ") + SLEDGE_VERSION + " -> " + latest + " (" + tag + ")\n");
@@ -2392,7 +2427,7 @@ int cmd_update(const Cli& cli, const char* argv0) {
         }
         return 0;
     }
-    if (same && !cli.has("force")) {
+    if (cmp == 0 && !cli.has("force")) {
         print(term::green("already up to date: ") + "sledge " + SLEDGE_VERSION + " (" + target + ")\n");
         print(term::dim("pass --force to re-download " + tag) + "\n");
         return 0;
