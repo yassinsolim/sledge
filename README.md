@@ -178,6 +178,7 @@ sledge logout [provider]
 sledge providers [--json]
 sledge models [provider] [--json]
 sledge config [show|init|path]
+sledge update [--check] [--force]
 ```
 
 Global options: `--privilege`, `--profile`, `--provider`, `--api-url`, `--model`, `--tool-mode`, `--reasoning-effort low|medium|high|xhigh`, `--workspace`, `--unrestricted`, `--approval ask|auto|deny` (`-y` is `--approval auto`), `--config`, `--adb-serial`, `--no-color`. Run `sledge help` for the full list.
